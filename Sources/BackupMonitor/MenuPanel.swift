@@ -2,6 +2,7 @@ import SwiftUI
 
 /// The panel that drops down from the menu bar icon.
 struct MenuPanel: View {
+    var onDismiss: () -> Void = {}
     @Environment(BackupModel.self) private var model
     @Environment(\.openWindow) private var openWindow
 
@@ -9,12 +10,17 @@ struct MenuPanel: View {
         if Paths.config.found { status } else { setUp }
     }
 
+    private func openMainWindow() {
+        openWindow(id: "main")
+        NSApp.activate()
+        onDismiss()
+    }
+
     /// Before setup there is nothing to report, only the way in.
     private var setUp: some View {
         SetupPrompt {
             model.setupActive = true
-            openWindow(id: "main")
-            NSApp.activate()
+            openMainWindow()
         }
         .disabled(model.settingsBusy)
     }
@@ -39,8 +45,7 @@ struct MenuPanel: View {
             if let message = model.attention ?? model.issues.first?.summary {
                 Button {
                     model.requestedSection = model.attentionSection
-                    openWindow(id: "main")
-                    NSApp.activate()
+                    openMainWindow()
                 } label: {
                     Label(message, systemImage: "exclamationmark.triangle")
                         .multilineTextAlignment(.leading).fixedSize(horizontal: false, vertical: true)
@@ -54,7 +59,6 @@ struct MenuPanel: View {
         }
         .padding(16)
         .frame(width: 368)
-        .background(.ultraThickMaterial)
     }
 
     private var nextBackup: String {
@@ -90,8 +94,7 @@ struct MenuPanel: View {
                     Button {
                         model.activityDay = nil
                         model.requestedSection = .activity
-                        openWindow(id: "main")
-                        NSApp.activate()
+                        openMainWindow()
                     } label: {
                         Label("View Activity", systemImage: "waveform.path.ecg").frame(maxWidth: .infinity)
                     }
@@ -106,16 +109,14 @@ struct MenuPanel: View {
                 }
                 Button {
                     model.requestedSection = .restore
-                    openWindow(id: "main")
-                    NSApp.activate()
+                    openMainWindow()
                 } label: {
                     Label("Restore Files…", systemImage: "clock.arrow.circlepath").frame(maxWidth: .infinity)
                 }
                 .help("Browse a snapshot and restore files from it")
             }
             Button {
-                openWindow(id: "main")
-                NSApp.activate()
+                openMainWindow()
             } label: {
                 HStack(spacing: 7) {
                     PilotMark().fill(style: FillStyle(eoFill: true))
@@ -276,6 +277,5 @@ struct SetupPrompt: View {
         }
         .padding(16)
         .frame(width: 368)
-        .background(.ultraThickMaterial)
     }
 }

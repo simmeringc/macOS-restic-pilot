@@ -1,0 +1,186 @@
+import CoreGraphics
+import Testing
+@testable import BackupMonitor
+
+@Suite struct MenuBarPlacementTests {
+    /// Built-in 16" MacBook Pro (33 pt notched menu bar, bottom Dock absent for clean math).
+    private let builtIn = ScreenMetrics(
+        frame: CGRect(x: 0, y: 0, width: 1728, height: 1117),
+        visibleFrame: CGRect(x: 0, y: 0, width: 1728, height: 1084),
+        safeAreaTop: 33
+    )
+
+    /// External 2560x1440 monitor to the right (25 pt menu bar, 5 pt bottom Dock offset).
+    private let externalRight = ScreenMetrics(
+        frame: CGRect(x: 1728, y: 0, width: 2560, height: 1440),
+        visibleFrame: CGRect(x: 1728, y: 5, width: 2560, height: 1410),
+        safeAreaTop: 0
+    )
+
+    /// External monitor to the left (negative X coordinates, Dock on left edge).
+    private let externalLeft = ScreenMetrics(
+        frame: CGRect(x: -2560, y: 0, width: 2560, height: 1440),
+        visibleFrame: CGRect(x: -2500, y: 0, width: 2500, height: 1416),
+        safeAreaTop: 0
+    )
+
+    /// External monitor stacked directly above the built-in display.
+    private let externalAbove = ScreenMetrics(
+        frame: CGRect(x: 0, y: 1117, width: 2560, height: 1440),
+        visibleFrame: CGRect(x: 0, y: 1117, width: 2560, height: 1416),
+        safeAreaTop: 0
+    )
+
+    @Test func anchorsDirectlyBelowNotchedMenuBarOnBuiltInDisplay() throws {
+        let status = CGRect(x: 1217, y: 1084, width: 34, height: 33)
+        let anchor = try #require(MenuBarPlacement.anchor(
+            screens: [builtIn, externalRight],
+            statusItemFrame: status,
+            mouseLocation: CGPoint(x: 1234, y: 1100)
+        ))
+        let frame = MenuBarPlacement.frame(for: anchor, contentSize: CGSize(width: 368, height: 273))
+        #expect(anchor.screen == builtIn)
+        #expect(frame.width == 368)
+        #expect(frame.height == 273)
+        #expect(frame.maxY == 1084 - MenuBarPlacement.gap)
+        #expect(frame.midX == 1234)
+    }
+
+    @Test func anchorsBelowSecondaryMonitorMenuBarToTheRight() throws {
+        let status = CGRect(x: 3780, y: 1415, width: 34, height: 25)
+        let anchor = try #require(MenuBarPlacement.anchor(
+            screens: [builtIn, externalRight],
+            statusItemFrame: status,
+            mouseLocation: CGPoint(x: 3797, y: 1428)
+        ))
+        let frame = MenuBarPlacement.frame(for: anchor, contentSize: CGSize(width: 368, height: 273))
+        #expect(anchor.screen == externalRight)
+        #expect(frame.maxY == 1415 - MenuBarPlacement.gap)
+        #expect(frame.midX == 3797)
+    }
+
+    @Test func anchorsAndClampsInsideLeftMonitorWithNegativeCoordinates() throws {
+        // Icon right near the left edge of the left-hand monitor, beside a left-side Dock.
+        let status = CGRect(x: -2490, y: 1416, width: 34, height: 24)
+        let anchor = try #require(MenuBarPlacement.anchor(
+            screens: [builtIn, externalLeft],
+            statusItemFrame: status,
+            mouseLocation: CGPoint(x: -2473, y: 1428)
+        ))
+        let frame = MenuBarPlacement.frame(for: anchor, contentSize: CGSize(width: 368, height: 273))
+        #expect(anchor.screen == externalLeft)
+        #expect(frame.minX == externalLeft.visibleFrame.minX + MenuBarPlacement.margin)
+        #expect(frame.maxY == 1416 - MenuBarPlacement.gap)
+    }
+
+    @Test func clampsNearRightEdgeWithoutSpillingOntoAdjacentMonitor() throws {
+        let status = CGRect(x: 1680, y: 1084, width: 34, height: 33)
+        let anchor = try #require(MenuBarPlacement.anchor(
+            screens: [builtIn, externalRight],
+            statusItemFrame: status,
+            mouseLocation: CGPoint(x: 1697, y: 1100)
+        ))
+        let frame = MenuBarPlacement.frame(for: anchor, contentSize: CGSize(width: 368, height: 273))
+        #expect(anchor.screen == builtIn)
+        #expect(frame.maxX == builtIn.visibleFrame.maxX - MenuBarPlacement.margin)
+    }
+
+    @Test func topEdgeClickOnStackedLowerMonitorStaysOnLowerMonitor() throws {
+        // Cursor slammed to y == 1117, which is both builtIn.frame.maxY and externalAbove.frame.minY.
+        let status = CGRect(x: 1200, y: 1084, width: 34, height: 33)
+        let anchor = try #require(MenuBarPlacement.anchor(
+            screens: [externalAbove, builtIn],
+            statusItemFrame: status,
+            mouseLocation: CGPoint(x: 1217, y: 1117)
+        ))
+        let frame = MenuBarPlacement.frame(for: anchor, contentSize: CGSize(width: 368, height: 273))
+        #expect(anchor.screen == builtIn)
+        #expect(frame.maxY == 1084 - MenuBarPlacement.gap)
+
+        // Even if statusItemFrame lagged on externalAbove, a pointer on the seam at builtIn's top band
+        // still picks builtIn rather than the bottom edge of externalAbove.
+        let lagged = CGRect(x: 1900, y: 2533, width: 34, height: 24)
+        let laggedAnchor = try #require(MenuBarPlacement.anchor(
+            screens: [externalAbove, builtIn],
+            statusItemFrame: lagged,
+            mouseLocation: CGPoint(x: 1217, y: 1117)
+        ))
+        #expect(laggedAnchor.screen == builtIn)
+        #expect(laggedAnchor.topY == 1084 - MenuBarPlacement.gap)
+    }
+
+    @Test func handlesReplicantLagWhenStatusWindowStillReportsPrimaryMonitor() throws {
+        let stalePrimaryStatus = CGRect(x: 1217, y: 1084, width: 34, height: 33)
+        let anchor = try #require(MenuBarPlacement.anchor(
+            screens: [builtIn, externalRight],
+            statusItemFrame: stalePrimaryStatus,
+            mouseLocation: CGPoint(x: 3800, y: 1428)
+        ))
+        let frame = MenuBarPlacement.frame(for: anchor, contentSize: CGSize(width: 368, height: 273))
+        #expect(anchor.screen == externalRight)
+        #expect(frame.maxY == 1415 - MenuBarPlacement.gap)
+        #expect(frame.midX == 3800)
+    }
+
+    @Test func respectsAutoHiddenAndFullscreenMenuBar() throws {
+        let fullscreenBuiltIn = ScreenMetrics(
+            frame: CGRect(x: 0, y: 0, width: 1728, height: 1117),
+            visibleFrame: CGRect(x: 0, y: 0, width: 1728, height: 1117),
+            safeAreaTop: 33
+        )
+        let slidDownStatus = CGRect(x: 1217, y: 1084, width: 34, height: 33)
+        let anchor = try #require(MenuBarPlacement.anchor(
+            screens: [fullscreenBuiltIn],
+            statusItemFrame: slidDownStatus,
+            mouseLocation: CGPoint(x: 1234, y: 1100)
+        ))
+        let frame = MenuBarPlacement.frame(for: anchor, contentSize: CGSize(width: 368, height: 273))
+        #expect(frame.maxY == 1084 - MenuBarPlacement.gap)
+
+        // Fallback when statusItemFrame is unavailable on an auto-hidden notched screen.
+        let fallbackAnchor = try #require(MenuBarPlacement.anchor(
+            screens: [fullscreenBuiltIn],
+            statusItemFrame: nil,
+            mouseLocation: CGPoint(x: 1234, y: 1100),
+            menuBarThickness: 24
+        ))
+        #expect(fallbackAnchor.topY == 1117 - 33 - MenuBarPlacement.gap)
+    }
+
+    @Test func growingAndShrinkingContentKeepsTopEdgePinnedBelowMenuBar() throws {
+        let status = CGRect(x: 1217, y: 1084, width: 34, height: 33)
+        let anchor = try #require(MenuBarPlacement.anchor(
+            screens: [builtIn],
+            statusItemFrame: status,
+            mouseLocation: CGPoint(x: 1234, y: 1100)
+        ))
+
+        let idle = MenuBarPlacement.frame(for: anchor, contentSize: CGSize(width: 368, height: 273))
+        let backingUp = MenuBarPlacement.frame(for: anchor, contentSize: CGSize(width: 368, height: 464))
+        let shrunk = MenuBarPlacement.frame(for: anchor, contentSize: CGSize(width: 368, height: 273))
+
+        #expect(idle.maxY == 1084 - MenuBarPlacement.gap)
+        #expect(backingUp.maxY == idle.maxY)
+        #expect(shrunk.maxY == idle.maxY)
+        #expect(backingUp.height == 464)
+        #expect(shrunk == idle)
+    }
+
+    @Test func clampsHeightOnShortDisplayAndSupportsKeyboardOpen() throws {
+        let shortScreen = ScreenMetrics(
+            frame: CGRect(x: 0, y: 0, width: 1024, height: 400),
+            visibleFrame: CGRect(x: 0, y: 0, width: 1024, height: 376),
+            safeAreaTop: 0
+        )
+        let status = CGRect(x: 600, y: 376, width: 34, height: 24)
+        let anchor = try #require(MenuBarPlacement.anchor(
+            screens: [shortScreen],
+            statusItemFrame: status,
+            mouseLocation: nil
+        ))
+        let frame = MenuBarPlacement.frame(for: anchor, contentSize: CGSize(width: 368, height: 464))
+        #expect(frame.maxY == 376 - MenuBarPlacement.gap)
+        #expect(frame.minY == MenuBarPlacement.margin)
+        #expect(frame.height == 376 - MenuBarPlacement.gap - MenuBarPlacement.margin)
+    }
+}

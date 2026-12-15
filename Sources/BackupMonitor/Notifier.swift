@@ -4,7 +4,7 @@ import ServiceManagement
 import UserNotifications
 
 extension Notification.Name {
-    /// Asks the always-present menu bar label to open the main window.
+    /// Asks the menu bar controller to open the main window.
     static let openMainWindow = Notification.Name("BackupMonitor.openMainWindow")
 }
 
@@ -14,8 +14,23 @@ extension Notification.Name {
 /// Clicking a notification opens the Restic Pilot window.
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDelegate {
+    private var model: BackupModel?
+    private var menuBar: MenuBarController?
+    private var didFinishLaunching = false
+
+    func configure(model: BackupModel) {
+        self.model = model
+        if didFinishLaunching && menuBar == nil && SnapshotRunner.outputDirectory == nil {
+            menuBar = MenuBarController(model: model)
+        }
+    }
+
     func applicationDidFinishLaunching(_ notification: Notification) {
+        didFinishLaunching = true
         guard SnapshotRunner.outputDirectory == nil else { return }
+        if let model, menuBar == nil {
+            menuBar = MenuBarController(model: model)
+        }
         let center = UNUserNotificationCenter.current()
         center.delegate = self
         center.requestAuthorization(options: [.alert, .sound]) { granted, error in
@@ -38,7 +53,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        menuBar?.close()
         RestoreJob.current?.stopForQuit()
+    }
+
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
+        false
     }
 
     /// Open at login is on by default: switched on once, on the first run, so turning it off
