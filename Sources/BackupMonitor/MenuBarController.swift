@@ -156,8 +156,9 @@ final class MenuBarController: NSObject, NSWindowDelegate {
 
     init(model: BackupModel) {
         self.model = model
+        // Leave the default autosaveName ("Item-0") so macOS keeps the user's saved menu bar
+        // position and visibility from MenuBarExtra instead of creating a new item behind the notch.
         self.statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
-        self.statusItem.autosaveName = "com.simmeringc.backup-monitor.statusItem"
 
         let panel = MenuBarPanel(
             contentRect: NSRect(x: 0, y: 0, width: 368, height: 280),
