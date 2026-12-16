@@ -57,11 +57,11 @@ Use four explicit plain-language states throughout Coverage (`BackupTree`, `Reco
 
 - Render a visible date-filter chip when filtered from Overview with one-click reset; never let a stale Overview date silently filter `Unresolved`.
 - Route remediation buttons to the relevant incident target (e.g., Activity/Retry for network errors, Security for check/restore/FDA, Schedule for job/config issues).
-- Offer a jump to the matching section of `restic-YYYY-MM.log` (**Open in log**), full unreadable-file list inspection when multiple errors exist, and a redacted **Copy details** action.
+- Offer a jump to the matching section of `restic-YYYY-MM.log` (**Open in log**), full unreadable-file list inspection when multiple errors exist, and **Copy redacted details** (plus **Copy redacted log** in the log sheet).
 - Track heartbeat delivery failures in `Unresolved` and `Problems`.
 
 ## Security, Setup, and Schedule
 
 - **Security:** Categorize every Security item explicitly as **Verified**, **Self-reported**, **Unverified**, or **Needs attention** with verification timestamp; invalidate audit cache on credential/settings edits. Never claim key non-deletion, FileVault, or full FDA unconditionally. Display incomplete restore tests as warnings consistently with Overview. Provide repeatable on-demand **Disaster Recovery Drills** (**Run Sample Drill…** / **Choose Files for Drill…**) with SHA-256 byte-for-byte parity verification and dated drill history.
 - **Setup:** Place Create vs. Connect vs. **Recover an existing Mac (read-only)** on step 1; keep recovery mode strictly read-only without loading scheduled jobs or running retention until the user enables backups afterward; clearly distinguish reconnect vs. credential edit vs. password rotation; validate exclusion patterns and `CHECK_SUBSET` bounds before saving; refuse silent fallback when existing settings files are unreadable; and tie "Backup finished" on reruns strictly to the current setup attempt.
-- **Schedule:** Surface compaction cadence (`PRUNE_INTERVAL_DAYS`), cached script/permission/job status, and an optional **Secondary local archive** section (**Configure…**, **Check Mount**, **Back Up to Local Archive Now**, **Dry Run**, **Browse Local Archive**) explicitly stating that scheduled backups and automated cleanup apply only to the primary repository.
+- **Schedule:** Surface compaction cadence (`PRUNE_INTERVAL_DAYS`) in **Edit Settings**, cached script/permission/job status in Schedule, and an optional **Secondary local archive** section (**Configure…**, **Check Mount**, **Back Up to Local Archive Now**, **Dry Run**, **Browse Local Archive**) explicitly stating that scheduled backups and automated cleanup apply only to the primary repository.

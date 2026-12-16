@@ -70,11 +70,11 @@ with Swift 6 and run `make app`. If you already have the app, open **Restic Pilo
 1. **Choose a mode and storage.** Start by choosing **Create a new backup**, **Connect to an existing repository**, or **Recover an existing Mac (read-only)**. Enter your B2 endpoint, bucket and application key, or choose a local folder, SFTP or a restic server.
 2. **Create, reconnect or recover.** Save the suggested password for a new repository or enter your existing password. Check the Mac name, especially when moving to a new Mac. In **Recover an existing Mac (read-only)** mode, Restic Pilot stages the tools without loading scheduled jobs or retention so you can restore files first and enable scheduled backups afterward.
 3. **Pick folders.** Select your home folder or individual folders. Review [what gets skipped](#what-is-skipped) before your first run.
-4. **Set a schedule.** Back up hourly by default. Choose how long to keep older versions, how often to compact the repository (weekly by default) and when to warn you about a missed backup.
+4. **Set a schedule.** Back up hourly by default. Choose how long to keep older versions, when to warn you about a missed backup and how much data to check each month.
 5. **Grant Full Disk Access** to restic using the path shown in setup.
 6. **Select Set Up.** Follow the first backup in Overview. To wait until the next interval, clear **Run the first backup now** before you finish.
 
-After the first run, open **Coverage** and try restoring a file. Change folders or timing under
+After the first run, open **Coverage** and try restoring a file. Change folders, timing or repository compaction frequency (weekly by default) under
 **Schedule → Setup → Edit Settings**. Use **Run Setup Again** to change storage or reconnect credentials; credential updates use destination-scoped Keychain items and roll back cleanly if a step fails (setup does not rotate an existing repository encryption password).
 
 ## Features
@@ -479,7 +479,7 @@ the two key items). To delete the backup itself, remove the repository from the 
 - **`SKIP previous run still going` for many hours:** A run is stuck or a lock is held. Look for a restic process. If there is none, run `restic-data unlock` and kick the job
 - **`repository is already locked`:** Another active restic run (such as a restore or another Mac's backup) holds the lock. Stale locks left by an interrupted or offline run are cleared automatically (`restic unlock`, never `--remove-all`) before daily cleanup, monthly checks and when a backup hits exit 11, logging an `INFO unlock` line when removed. Note that restic only treats a lock as stale once its process is gone on the same host or its refresh window (~30 minutes) has expired, so a freshly interrupted lock from another host will clear on a subsequent run rather than immediately. Daily cleanup waits up to 15 minutes and the monthly check waits up to 60 minutes for an active lock to clear. If a live lock is still held, the run fails with the lock details and the next run catches up
 - **The icon has a yellow clock (late):** The Mac was asleep or off. The next run catches up. If it stays late, check that both jobs are loaded (Schedule)
-- **Schedule says Older version, Missing, Permissions or Not loaded:** Click Update or Repair, or run `backup/install.sh`
+- **Schedule says Older version, Missing, Wrong permissions or Not loaded:** Click Update or Repair, or run `backup/install.sh`
 - **No alerts arrive:** Notifications for Restic Pilot are off in System Settings, or the app is not running. Security checks the permission
 - **A backup fails with a quota or cap message:** The storage provider's daily cap is lower than the run needs. Raise it, or wait for the next day
 - **Restore fails or stops partway:** Check the free space on the destination and the provider's download cap, then retry. Single restores go to a new folder; multi-item or large recoveries queued in **Restore Queue** can pause and resume across app restarts, and cancelling a queued item safely removes its partial folder
@@ -608,9 +608,10 @@ key** (key ID and key) and the Backblaze account login.
 Steps 4 through 7 can also be done safely in the app instead of the terminal: install it (`make app`,
 or from the disk image), and on step 1 of setup choose **Recover an existing Mac (read-only)**.
 Enter the repository details, key and password, and choose the old Mac name. Recovery mode installs
-the tools without loading scheduled backup jobs or running retention, opens **Restore** directly so
-you can recover your files first, and lets you enable scheduled backups separately once recovery is
-complete. Setup saves credentials in Keychain, so the `security` commands in step 5 can be skipped.
+the tools without loading scheduled backup jobs or running retention, offers **Browse & Restore Files**
+to open **Restore** directly so you can recover your files first, and lets you enable scheduled backups
+separately once recovery is complete. Setup saves credentials in Keychain, so the `security` commands
+in step 5 can be skipped.
 
 ## Trademarks
 

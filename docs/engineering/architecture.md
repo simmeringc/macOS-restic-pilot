@@ -5,10 +5,10 @@
 Restic Pilot separates background backup execution from interactive monitoring and recovery:
 
 1. **Scheduled backup & local archive layer (`backup/bin/restic-data*`, `backup/launchd/*.plist`, `backup/install.sh`):**
-   - Installed into `~/.local/bin/` and `~/Library/LaunchAgents/` atomically without overwriting user settings. `backup/install.sh status` verifies file hashes, executable modes (`700`/`644`), `config` safety (`0600` owner-only), restic binary presence, and loaded LaunchAgents.
+   - Installed into `~/.local/bin/` and `~/Library/LaunchAgents/` atomically without overwriting user settings. `backup/install.sh status` verifies file hashes, executable modes (`700`/`644`), `config` safety (owner-owned, no group/other write; written `0600`), restic binary presence, and loaded LaunchAgents.
    - `com.simmeringc.restic-data-backup` runs `restic-data-backup` on `StartInterval` (`BACKUP_INTERVAL_MINUTES`, default 60m) and at login (`RunAtLoad`).
    - `com.simmeringc.restic-data-watchdog` runs `restic-data-watchdog` hourly, independent of the backup job, alerting after `WATCHDOG_HOURS` without a clean backup, falling back to `~/Library/Logs/restic-data/status.log` if `config` cannot be loaded, and handling future-clock anomalies with a bounded grace window.
-   - `restic-data` wraps `restic` with Keychain credentials (or `RESTIC_PASSWORD_FILE`), checks Keychain command exit status before exporting, and pins `BM_EXPECTED_SCOPE` so a mid-run settings edit can never redirect maintenance to another repository or host.
+   - `restic-data` wraps `restic` with Keychain credentials (or `RESTIC_PASSWORD_FILE`), checks Keychain command exit status before exporting, and enforces caller-pinned `BM_EXPECTED_SCOPE` via `restic-data-config` so a mid-run settings edit can never redirect maintenance to another repository or host.
    - `restic-data-secondary` provides an independent, on-demand encrypted local archive runner (`backup [--dry-run] | status | init | snapshots`) with assignment-only config parsing, `/Volumes/*` mount verification, its own `secondary-<scope>` log folder and `.running-secondary` lock, and zero scheduled jobs or primary retention mutations.
 2. **Native macOS application (`Sources/BackupMonitor/`):**
    - Swift 6 (`SwiftUI` + `AppKit`), macOS 15+, menu bar status item (`MenuBarController` + `MenuPanel`) and full window (`MainWindow`). Zero external SwiftPM dependencies (uses system `SQLite3` C library for the optional local metadata index).
