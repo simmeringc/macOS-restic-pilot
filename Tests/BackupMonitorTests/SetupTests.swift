@@ -19,6 +19,14 @@ import Testing
         #expect(report.items.filter(\.needsAttention).map(\.name) == ["restic-data-backup", "com.simmeringc.restic-data-watchdog"])
     }
 
+    @Test func wrongPermissionsNeedAttention() throws {
+        let report = Setup.parse("script\trestic-data\tpermissions\tmode 644, expected 700\nsummary\tstate\toutdated\n")
+        let item = try #require(report.items.first)
+        #expect(item.needsAttention)
+        #expect(item.stateText == "Wrong permissions")
+        #expect(item.detail == "mode 644, expected 700")
+    }
+
     @Test func unknownSummaryWhenTheOutputIsEmpty() {
         #expect(Setup.parse("").summary == .unknown)
     }

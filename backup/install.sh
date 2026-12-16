@@ -128,13 +128,14 @@ put() {   # put <source> <destination> <mode>
   local src=$1 dest=$2 mode=$3 target=$(at "$2")
   if [[ -f $target ]] && cmp -s "$src" "$target"; then
     if [[ $(stat -f %Lp "$target") != $mode ]]; then
-      run chmod "$mode" "$target"; did "fixed permissions" "fix permissions" "$(tilde "$dest")"
+      run chmod "$mode" "$target" || die "cannot fix permissions on $target"
+      did "fixed permissions" "fix permissions" "$(tilde "$dest")"
     else
       say "  unchanged  $(tilde "$dest")"
     fi
   else
     local what=installed now=install; [[ -e $target ]] && what=updated now=update
-    keep_copy "$dest"
+    keep_copy "$dest" || die "cannot preserve $target"
     if (( ! dry )); then
       mkdir -p "${target:h}" || die "cannot create ${target:h}"
       local tmp; tmp=$(mktemp "${target:h}/.${target:t}.XXXXXX") || die "cannot write in ${target:h}"
@@ -148,10 +149,18 @@ put() {   # put <source> <destination> <mode>
 
 # ---- settings ------------------------------------------------------------------------------
 
+# The config runs as shell code. Check the actual file even if reached via a symlink.
+config_safe_to_source() {
+  local file=$1 perms
+  [[ -f $file && -r $file && -O $file ]] || return 1
+  perms=$(stat -L -f %Lp "$file") || return 1
+  (( (8#$perms & 8#022) == 0 ))
+}
+
 # Values from the config file, the way the scripts see them.
 load_config() {
   local file=$(at "$CONFIG_DIR/config")
-  [[ -r $file ]] || return 1
+  config_safe_to_source "$file" || return 1
   local out
   out=$(BACKUP_MONITOR_CONFIG_DIR=$(at "$CONFIG_DIR") /bin/zsh -c '
     source "$1" >/dev/null || exit 1
@@ -172,13 +181,14 @@ needs_storage_key() { [[ $CFG_RESTIC_REPOSITORY == (s3|b2):* ]]; }
 
 check_config() {
   local file=$(at "$CONFIG_DIR/config") errors=0 n=0 line
-  [[ -r $file ]] || { print -u2 "  error: $(tilde "$CONFIG_DIR")/config is missing"; return 1; }
+  config_safe_to_source "$file" || {
+    print -u2 "  error: $(tilde "$CONFIG_DIR")/config must be a readable file you own with no group or other write access"
+    return 1
+  }
   if cmp -s "$file" "$SRC/examples/config"; then
     print -u2 "  error: $(tilde "$CONFIG_DIR")/config is still the example; fill in your repository and host"
     return 1
   fi
-  local perms=$(stat -f %Lp "$file")
-  (( (8#$perms & 8#022) == 0 )) || { print -u2 "  error: $(tilde "$CONFIG_DIR")/config can be changed by other users (chmod 600 it)"; errors=1; }
   for line in "${(@f)$(<"$file")}"; do
     (( n++ ))
     [[ $line =~ '^[[:space:]]*(#.*)?$' ]] && continue
@@ -331,6 +341,7 @@ do_status() {
 
   local cfg=$(at "$CONFIG_DIR/config")
   if [[ ! -e $cfg ]]; then row config config missing "$(tilde "$CONFIG_DIR/config")"; summary=needs-config
+  elif ! config_safe_to_source "$cfg"; then row config config invalid "$(tilde "$CONFIG_DIR/config")"; summary=needs-config
   elif cmp -s "$cfg" "$SRC/examples/config"; then row config config example "$(tilde "$CONFIG_DIR/config")"; summary=needs-config
   elif ! load_config; then row config config invalid "$(tilde "$CONFIG_DIR/config")"; summary=needs-config
   else row config config ok "$(tilde "$CONFIG_DIR/config")"; fi
@@ -339,20 +350,25 @@ do_status() {
   done
 
   local any=0 stale=0
-  check_file() {   # check_file <kind> <source> <destination>
+  check_file() {   # check_file <kind> <source> <destination> <expected_mode>
+    local mode detail=$(tilde "$3")
     target=$(at "$3")
     if [[ ! -e $target ]]; then state=missing
-    elif cmp -s "$2" "$target"; then state=current; any=1
-    elif [[ -n ${installed_hash[$3]:-} && ${installed_hash[$3]} != $(sha "$target") ]]; then state=edited; any=1; stale=1
-    else state=outdated; any=1; stale=1; fi
-    [[ $state == missing ]] && stale=1
-    row $1 "${3:t}" $state "$(tilde "$3")"
+    elif cmp -s "$2" "$target"; then
+      mode=$(stat -f %Lp "$target") || mode=unknown
+      if [[ $mode == $4 ]]; then state=current
+      else state=permissions; detail+=" (mode $mode, expected $4)"; fi
+    elif [[ -n ${installed_hash[$3]:-} && ${installed_hash[$3]} != $(sha "$target") ]]; then state=edited
+    else state=outdated; fi
+    [[ $state == missing ]] || any=1
+    [[ $state == current ]] || stale=1
+    row $1 "${3:t}" $state "$detail"
   }
-  for f in $SRC/bin/*(.); do check_file script "$f" "$BIN_DIR/${f:t}"; done
+  for f in $SRC/bin/*(.); do check_file script "$f" "$BIN_DIR/${f:t}" 700; done
   local tmpdir=$(mktemp -d "${TMPDIR:-/tmp}/backup-monitor-status.XXXXXX")
   for label in $LABELS; do
     render_plist "$label" "$tmpdir/$label.plist"
-    check_file plist "$tmpdir/$label.plist" "$AGENTS/$label.plist"
+    check_file plist "$tmpdir/$label.plist" "$AGENTS/$label.plist" 644
     if [[ -z $destdir ]]; then
       if ! loaded "$label"; then
         row job $label not-loaded; stale=1
@@ -364,15 +380,9 @@ do_status() {
     fi
   done
   rm -rf -- "$tmpdir"
-  # The settings come first; then whether anything is installed; then whether it all matches.
-  if [[ -z $summary ]]; then
-    if (( ! any )); then summary=not-installed
-    elif (( stale || settings_missing )); then summary=outdated
-    else summary=installed; fi
-  fi
-
   if [[ -z $destdir && -n ${CFG_RESTIC_BIN:-} ]]; then
-    [[ -x $CFG_RESTIC_BIN ]] && row tool restic present "$CFG_RESTIC_BIN" || row tool restic missing "$CFG_RESTIC_BIN"
+    if [[ -f $CFG_RESTIC_BIN && -x $CFG_RESTIC_BIN ]]; then row tool restic present "$CFG_RESTIC_BIN"
+    else row tool restic missing "$CFG_RESTIC_BIN"; stale=1; fi
     local name names=()
     needs_storage_key && names=($CFG_KEYCHAIN_B2_KEY_ID $CFG_KEYCHAIN_B2_KEY)
     if [[ -n $CFG_RESTIC_PASSWORD_FILE ]]; then
@@ -385,6 +395,12 @@ do_status() {
     for name in $names; do
       /usr/bin/security find-generic-password -s "$name" >/dev/null 2>&1 && row keychain $name present || row keychain $name missing
     done
+  fi
+  # The settings come first; then whether anything is installed; then whether it all matches.
+  if [[ -z $summary ]]; then
+    if (( ! any )); then summary=not-installed
+    elif (( stale || settings_missing )); then summary=outdated
+    else summary=installed; fi
   fi
   local manifest_version=$(sed -n 's/^# version //p' "$(at "$MANIFEST")" 2>/dev/null)
   row version source "$(version)" "${manifest_version:-none}"
@@ -413,6 +429,14 @@ do_status() {
 
 # ---- uninstall -----------------------------------------------------------------------------
 
+remove_installed_file() {
+  local target=$(at "$1")
+  [[ -e $target ]] || return 0
+  keep_copy "$1" || die "cannot preserve $target"
+  run rm -f "$target" || die "cannot remove $target"
+  did removed remove "$(tilde "$1")"
+}
+
 do_uninstall() {
   (( dry )) && say "Dry run: nothing is changed."
   local label f
@@ -429,11 +453,11 @@ do_uninstall() {
   for label in $LABELS; do
     f=$AGENTS/$label.plist
     run rm -f "$(at "$STATE_DIR/reload-pending-$label")"
-    [[ -e $(at "$f") ]] && { keep_copy "$f"; run rm -f "$(at "$f")"; did removed remove "$(tilde "$f")"; }
+    remove_installed_file "$f"
   done
   for f in $SRC/bin/*(.); do
     f=$BIN_DIR/${f:t}
-    [[ -e $(at "$f") ]] && { keep_copy "$f"; run rm -f "$(at "$f")"; did removed remove "$(tilde "$f")"; }
+    remove_installed_file "$f"
   done
   [[ -e $(at "$MANIFEST") ]] && run rm -f "$(at "$MANIFEST")"
   if (( purge )); then

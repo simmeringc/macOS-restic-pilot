@@ -12,7 +12,21 @@ enum Setup {
         let kind: String, name: String, state: String, detail: String
         var id: String { kind + "/" + name }
         /// States that need the installer (or the settings) to be fixed.
-        var needsAttention: Bool { ["missing", "outdated", "edited", "not-loaded", "pending", "example", "invalid"].contains(state) }
+        var needsAttention: Bool { ["missing", "outdated", "edited", "permissions", "not-loaded", "pending", "example", "invalid"].contains(state) }
+
+        var stateText: String {
+            switch state {
+            case "missing": "Missing"
+            case "outdated": "Older version"
+            case "permissions": "Wrong permissions"
+            case "edited": "Edited by hand"
+            case "not-loaded": "Not loaded"
+            case "pending": "Reload pending"
+            case "example": "Still the example"
+            case "invalid": "Does not load"
+            default: state
+            }
+        }
     }
 
     enum Summary: String, Sendable {
@@ -97,7 +111,7 @@ struct SetupSection: View {
                 }
                 ForEach(report.items.filter(\.needsAttention)) { item in
                     LabeledContent {
-                        Text(stateText(item.state)).foregroundStyle(.orange)
+                        Text(item.stateText).foregroundStyle(.orange)
                     } label: {
                         Text(item.name).font(.callout.monospaced())
                         Text(item.detail)
@@ -212,19 +226,6 @@ struct SetupSection: View {
             Label("Settings need filling in", systemImage: "exclamationmark.triangle.fill").foregroundStyle(.orange)
         case .unknown:
             Label("Unknown", systemImage: "questionmark.circle").foregroundStyle(.secondary)
-        }
-    }
-
-    private func stateText(_ state: String) -> String {
-        switch state {
-        case "missing": "Missing"
-        case "outdated": "Older version"
-        case "edited": "Edited by hand"
-        case "not-loaded": "Not loaded"
-        case "pending": "Reload pending"
-        case "example": "Still the example"
-        case "invalid": "Does not load"
-        default: state
         }
     }
 }

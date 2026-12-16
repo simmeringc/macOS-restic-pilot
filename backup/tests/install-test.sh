@@ -6,6 +6,8 @@ setopt err_exit pipe_fail
 SRC=${0:A:h:h}
 STAGE=$(mktemp -d "${TMPDIR:-/tmp}/bm-install-test.XXXXXX")
 trap 'rm -rf -- "$STAGE"' EXIT
+export HOME="$STAGE/home" TMPDIR="$STAGE"
+mkdir -p "$HOME/.config"
 CONF="$STAGE$HOME/.config/backup-monitor"
 pass=0
 ok() { print -r -- "ok    $*"; (( pass++ )) || true; }
@@ -33,6 +35,7 @@ for f in $SRC/bin/*(.); do
 done
 for job in backup watchdog; do
   plist=$STAGE$HOME/Library/LaunchAgents/com.simmeringc.restic-data-$job.plist
+  [[ $job == backup ]] && backup_plist=$plist
   plutil -lint -s "$plist" || fail "$job plist does not lint"
   [[ $(/usr/libexec/PlistBuddy -c 'Print :ProgramArguments:0' "$plist") == $HOME/.local/bin/restic-data-$job ]] || fail "$job plist path"
   [[ $(/usr/libexec/PlistBuddy -c 'Print :StandardOutPath' "$plist") == $HOME/Library/Logs/restic-data/launchd-$job.log ]] || fail "$job log path"
@@ -45,9 +48,53 @@ out=$(inst install 2>&1)
 inst status >/dev/null || fail "status should report current"
 ok "a second run changes nothing and status is current"
 
+script="$STAGE$HOME/.local/bin/restic-data"
+chmod 644 "$script"
+chmod 600 "$plist"
+if report=$(inst status --porcelain); then fail "wrong permissions reported current"; fi
+[[ $report == *$'script\trestic-data\tpermissions\t'*"mode 644, expected 700"* &&
+   $report == *$'plist\t'${plist:t}$'\tpermissions\t'*"mode 600, expected 644"* &&
+   $report == *$'summary\tstate\toutdated'* ]] || fail "wrong mode detail: $report"
+mkdir "$STAGE/stubs"
+print -r -- '#!/bin/zsh
+exit 1' > "$STAGE/stubs/chmod"
+chmod +x "$STAGE/stubs/chmod"
+if out=$(PATH="$STAGE/stubs:$PATH" inst install 2>&1); then fail "failed chmod reported success"; fi
+[[ $out == *"cannot fix permissions"* ]] || fail "wrong chmod failure: $out"
+inst install >/dev/null
+[[ $(stat -f %Lp "$script") == 700 && $(stat -f %Lp "$plist") == 644 ]] || fail "modes not repaired"
+inst status >/dev/null || fail "repaired install still stale"
+ok "wrong script and plist permissions are reported and repaired, and chmod failures stop installation"
+
+cp "$CONF/config" "$STAGE/config.good"
+print -r -- "touch '$STAGE/sourced'" >> "$CONF/config"
+for mode in 664 666; do
+  chmod "$mode" "$CONF/config"
+  if report=$(inst status --porcelain); then fail "status accepted mode $mode"; fi
+  [[ $report == *$'config\tconfig\tinvalid'* && $report == *$'summary\tstate\tneeds-config'* ]] || fail "unsafe config status: $report"
+  if inst install >/dev/null 2>&1; then fail "install accepted mode $mode"; fi
+  [[ ! -e "$STAGE/sourced" ]] || fail "unsafe config ran at mode $mode"
+done
+cp "$STAGE/config.good" "$CONF/config"
+chmod 644 "$CONF/config"
+inst status >/dev/null || fail "owner-writable config rejected"
+ok "unsafe config permissions prevent sourcing during status and install"
+
 print "# edited" >> "$STAGE$HOME/.local/bin/restic-data-status"
 report=$(inst status --porcelain || true)
 [[ $report == *$'script\trestic-data-status\tedited'* ]] || fail "a hand edit is not reported: $report"
+replaced="$STAGE$HOME/Library/Application Support/Backup Monitor/replaced"
+: > "$replaced"  # A file here makes creating the preservation directory fail.
+cp "$STAGE$HOME/.local/bin/restic-data-status" "$STAGE/edited"
+if out=$(inst update 2>&1); then fail "update ignored preservation failure"; fi
+[[ $out == *"cannot preserve"* ]] && cmp -s "$STAGE/edited" "$STAGE$HOME/.local/bin/restic-data-status" || fail "edit lost: $out"
+cp "$backup_plist" "$STAGE/original.plist"
+print '<!-- edited -->' >> "$backup_plist"
+if out=$(inst uninstall 2>&1); then fail "uninstall ignored preservation failure"; fi
+[[ $out == *"cannot preserve"* ]] && grep -q '<!-- edited -->' "$backup_plist" || fail "edited plist lost: $out"
+cp "$STAGE/original.plist" "$backup_plist"
+rm "$replaced"
+ok "failed preservation blocks both replacement and removal of edited files"
 out=$(inst update 2>&1)
 [[ $out == *"updated  ~/.local/bin/restic-data-status"* && $out == *"kept the previous"* ]] || fail "update did not restore and keep the edit: $out"
 cmp -s "$SRC/bin/restic-data-status" "$STAGE$HOME/.local/bin/restic-data-status" || fail "update did not restore the script"
@@ -109,7 +156,12 @@ esac
 STUB
   chmod +x "$H/launchctl"
   cp "$SRC/examples/config" "$H/.config/backup-monitor/config"
-  sed -i '' -e 's/my-backup-bucket/test-bucket/' -e 's/^RESTIC_HOST=.*/RESTIC_HOST="test-host"/' "$H/.config/backup-monitor/config"
+  print -r -- 'RESTIC_REPOSITORY="$HOME/repository"
+RESTIC_HOST="test-host"
+RESTIC_BIN="$HOME/mock-restic"
+RESTIC_PASSWORD_FILE="$HOME/fixture"' >> "$H/.config/backup-monitor/config"
+  touch "$H/fixture" "$H/mock-restic"
+  chmod 700 "$H/mock-restic"
   flag=(); [[ $mode == later ]] && flag=(--no-first-run)
   out=$(HOME=$H BACKUP_MONITOR_CONFIG_DIR= BACKUP_MONITOR_LAUNCHCTL=$H/launchctl "$SRC/install.sh" install $flag 2>&1) || fail "install ($mode) failed: $out"
   for job in backup watchdog; do
@@ -123,10 +175,8 @@ STUB
   done
   if [[ $mode == later ]]; then
     label=com.simmeringc.restic-data-backup
-    print 'BACKUP_INTERVAL_MINUTES="30"
-RESTIC_REPOSITORY="/tmp/test-repo"
-RESTIC_PASSWORD_FILE="$HOME/fixture"' >> "$H/.config/backup-monitor/config"
-    touch "$H/state/running" "$H/fixture"
+    print 'BACKUP_INTERVAL_MINUTES="30"' >> "$H/.config/backup-monitor/config"
+    touch "$H/state/running"
     mock_inst() { HOME=$H BACKUP_MONITOR_CONFIG_DIR= BACKUP_MONITOR_LAUNCHCTL=$H/launchctl "$SRC/install.sh" "$@"; }
     mock_inst install >/dev/null || fail "could not save deferred schedule"
     report=$(mock_inst status --porcelain || true)
@@ -137,6 +187,13 @@ RESTIC_PASSWORD_FILE="$HOME/fixture"' >> "$H/.config/backup-monitor/config"
     mock_inst status >/dev/null || fail "pending marker not cleared"
     [[ $(/usr/libexec/PlistBuddy -c 'Print :StartInterval' "$H/state/booted-$label.plist") == 1800 ]] || fail "retry left old schedule active"
     ok "a deferred schedule stays pending until the new interval is loaded"
+    chmod 600 "$H/mock-restic"
+    for condition in nonexecutable missing; do
+      if report=$(mock_inst status --porcelain); then fail "$condition restic reported installed"; fi
+      [[ $report == *$'tool\trestic\tmissing'* && $report == *$'summary\tstate\toutdated'* ]] || fail "missing tool status: $report"
+      rm -f "$H/mock-restic"
+    done
+    ok "a missing or nonexecutable restic makes status fail"
   fi
   leftovers=("${TMPDIR:-/tmp}"/backup-monitor-load.*(N))
   (( ! $#leftovers )) || fail "a temporary plist was left behind ($mode)"
