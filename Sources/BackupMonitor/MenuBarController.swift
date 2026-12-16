@@ -234,9 +234,7 @@ final class MenuBarController: NSObject, NSWindowDelegate {
             Task { @MainActor [weak self] in self?.observeHealth() }
         }
         guard let button = statusItem.button else { return }
-        let image = MenuBarIcon.image(for: health)
-        image.accessibilityDescription = description
-        button.image = image
+        button.image = MenuBarIcon.image(for: health)
         button.toolTip = description
         button.setAccessibilityLabel(description)
     }
