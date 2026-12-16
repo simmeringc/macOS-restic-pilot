@@ -397,8 +397,11 @@ final class BackupModel {
     }
 
     func runAudit() async {
-        let fingerprint = invalidateAuditIfNeeded(for: dependencies.loadConfig())
-        guard !auditing else { return }
+        let current = dependencies.loadConfig()
+        let fingerprint = invalidateAuditIfNeeded(for: current)
+        // A settings edit can precede the next refresh. Never pass the previous
+        // destination's backup or snapshot to an audit of the new destination.
+        guard current.scope == paths.scope, !auditing else { return }
         auditing = true
         pendingAuditFingerprint = fingerprint
         let request = auditRequest

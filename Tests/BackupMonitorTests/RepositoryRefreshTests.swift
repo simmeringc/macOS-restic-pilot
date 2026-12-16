@@ -233,6 +233,22 @@ struct RepositoryRefreshTests {
         #expect(model.auditItems.isEmpty && model.auditedAt == nil)
     }
 
+    @Test func auditWaitsForTheNewDestinationHistory() async throws {
+        let box = try Fixture()
+        let model = box.model()
+        try box.writeLog()
+        await model.refresh()
+        await model.runAudit()
+        #expect(model.auditItems.count == 1)
+        box.config.repository = "other-repo"
+        await model.runAudit()
+        #expect(model.auditItems.isEmpty && model.auditedAt == nil && !model.auditing)
+        await model.refresh()
+        await model.runAudit()
+        #expect(model.auditItems.count == 1)
+        #expect(model.auditFingerprint == Audit.fingerprint(for: box.config, configDir: box.paths.configDir))
+    }
+
     @Test func scheduledMeasurementClearsManualErrorOnlyWhenNewer() async throws {
         let box = try Fixture()
         let model = box.model()
