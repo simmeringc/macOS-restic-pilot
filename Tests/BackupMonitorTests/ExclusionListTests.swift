@@ -257,6 +257,42 @@ import Testing
         #expect(rules.importantExclusions(home: home) == ["~/Library/Containers", "~/Documents"])
     }
 
+    @Test func inspectTargetsTheDecidingGroupIncludingOverrides() throws {
+        let home = URL(filePath: "/fixture", directoryHint: .isDirectory)
+        let rules = ExcludeRules(text: """
+            # Skipped: library data
+            $HOME/Library/*
+            !$HOME/Library/Mail
+
+            # Skipped: app sandboxes
+            $HOME/Library/Containers
+            """, home: home.path)
+        let important = rules.importantGroups(home: home)
+        let containers = try #require(important.first { $0.path == "~/Library/Containers" })
+        #expect(containers.groupID == 1)
+        #expect(rules.groups[containers.groupID].reason == "App sandboxes")
+        #expect(important.first { $0.path == "~/Library/Group Containers" }?.groupID == 0)
+        #expect(!important.contains { $0.path == "~/Library/Mail" })
+    }
+
+    @Test func searchMatchesFullReasonsAndPatternsWithoutChangingGroupIDs() {
+        let groups = ExcludeRules(text: """
+            # Skipped: caches, rebuilt automatically
+            $HOME/Library/Caches
+
+            # Skipped: tool output
+            $HOME/**/node_modules
+            $HOME/**/.venv
+            """, home: "/fixture").groups
+        func ids(_ query: String) -> [Int] { groups.filter { $0.matchesSearch(query) }.map(\.id) }
+        #expect(ids("  REBUILT ") == [0])
+        #expect(ids("tool Output") == [1])
+        #expect(ids("~/**/.venv") == [1])
+        #expect(ids("NODE_modules") == [1])
+        #expect(ids("missing").isEmpty)
+        #expect(ids("  ") == [0, 1])
+    }
+
     @Test func navigationUsesStableSortedTargetsAndVirtualHiddenAncestor() {
         let home = URL(filePath: "/fixture", directoryHint: .isDirectory)
         var targets = ExclusionMatches(["/fixture/Projects/B", "/fixture/Projects/A"])

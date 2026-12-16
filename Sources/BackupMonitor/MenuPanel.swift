@@ -143,14 +143,13 @@ struct MenuPanel: View {
                         model.requestedSection = .activity
                         openMainWindow()
                     } label: {
-                        Label("View Activity", systemImage: "waveform.path.ecg").frame(maxWidth: .infinity)
+                        Label("View Activity", systemImage: "waveform.path.ecg")
                     }
                 } else {
                     Button {
                         Task { await model.backUpNow() }
                     } label: {
                         Label(model.startingBackup ? "Starting…" : "Back Up Now", systemImage: "arrow.clockwise.circle")
-                            .frame(maxWidth: .infinity)
                     }
                     .disabled(model.startingBackup || model.recoveryRunning || model.setupActive)
                 }
@@ -158,10 +157,11 @@ struct MenuPanel: View {
                     model.requestedSection = .restore
                     openMainWindow()
                 } label: {
-                    Label("Restore Files…", systemImage: "clock.arrow.circlepath").frame(maxWidth: .infinity)
+                    Label("Restore Files…", systemImage: "clock.arrow.circlepath")
                 }
                 .help("Browse a snapshot and restore files from it")
             }
+            .buttonStyle(MenuPanelSecondaryButtonStyle())
             Button {
                 openMainWindow()
             } label: {
@@ -176,6 +176,33 @@ struct MenuPanel: View {
             .controlSize(.large)
             .buttonStyle(.borderedProminent)
         }
+    }
+}
+
+/// Keep the controls distinct from the vibrant backdrop even while the app is inactive.
+private struct MenuPanelSecondaryButtonStyle: ButtonStyle {
+    @Environment(\.isEnabled) private var isEnabled
+    @Environment(\.colorScheme) private var colorScheme
+    @State private var hovering = false
+
+    func makeBody(configuration: Configuration) -> some View {
+        let shape = RoundedRectangle(cornerRadius: 8, style: .continuous)
+        let pressed = isEnabled && configuration.isPressed
+        let highlighted = isEnabled && hovering && !pressed
+        let surface = colorScheme == .dark ? Color(white: highlighted ? 0.36 : 0.28) : Color.white
+        let border = highlighted ? Color.primary.opacity(0.26) : Color(nsColor: .separatorColor)
+        return configuration.label
+            .foregroundStyle(.primary)
+            .frame(maxWidth: .infinity, minHeight: 32)
+            .background {
+                shape.fill(surface.opacity(highlighted ? 1 : 0.92))
+                    .shadow(color: .black.opacity(pressed ? 0 : 0.10), radius: 1, y: 1)
+                if pressed { shape.fill(.black.opacity(0.12)) }
+                shape.strokeBorder(border, lineWidth: 1)
+            }
+            .contentShape(shape)
+            .opacity(isEnabled ? 1 : 0.45)
+            .onHover { hovering = $0 }
     }
 }
 

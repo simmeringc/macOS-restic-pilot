@@ -28,6 +28,7 @@ struct CoverageEvidence: Sendable {
 
     /// Standalone checks must also inspect the ancestors that the outline visits on expansion.
     func check(_ url: URL, confirmed: Bool) -> Assessment {
+        if let problem = rules.problem { return Assessment(.unverified, problem) }
         let path = ExcludeRules.highlightKey(url.path)
         var parent = (path as NSString).deletingLastPathComponent
         if let root = roots.first(where: { CoverageSettings.isWithin(path, root: $0) }) {
@@ -121,15 +122,13 @@ struct BackupTreeNode: Identifiable, Sendable {
     var isFile = false
     var changesFromParent = true
     var mirrorURL: URL?
+    /// Only the first skipped node in a branch is a navigation target, as in ExclusionCounter.
+    var exclusionRule: Int?
     /// A folder's own status, independent of any exclusions inside it.
     var inherits: Coverage?
     private var evidence: CoverageEvidence? = nil
 
     var state: Coverage { inherits ?? coverage }
-    var statusLabel: String? {
-        if state == .partial { return "Partially included" }
-        return state.tag
-    }
     var isExpandable: Bool { fixedChildren != nil || (url != nil && !isFile) }
     var key: String? { url.map { ExcludeRules.highlightKey($0.path) } }
 
@@ -185,6 +184,9 @@ struct BackupTreeNode: Identifiable, Sendable {
         let status = evidence.assess(url, inheritedExclusion: inheritedExclusion)
         var node = BackupTreeNode(id: id, name: entry.name, detail: status.detail, coverage: status.coverage,
                                   url: url, isFile: !entry.isDirectory)
+        if status.coverage == .excluded, inheritedExclusion == nil, status.detail != ExcludeRules.cacheReason {
+            node.exclusionRule = evidence.rules.decidingRule(forPath: url.path)
+        }
         if status.coverage == .notBackedUp, let copy {
             if id == "home/Library" {
                 node.coverage = .partial
@@ -336,6 +338,28 @@ struct BackupTreeNode: Identifiable, Sendable {
 
 // MARK: - View
 
+/// Count the home directory's entries, including the contents of its virtual dotfile group.
+struct CoverageSummary {
+    private(set) var verified = 0
+    private(set) var included = 0
+    private(set) var pending = 0
+    private(set) var excluded = 0
+
+    init(tree: BackupTreeNode?) {
+        for child in tree?.fixedChildren ?? [] {
+            for node in child.fixedChildren ?? [child] {
+                switch node.state {
+                case .verified: verified += 1
+                case .included: included += 1
+                case .pending: pending += 1
+                case .excluded, .unverified, .notBackedUp: excluded += 1
+                case .home, .partial, .mirrored: break
+                }
+            }
+        }
+    }
+}
+
 /// Work only with materialized rows. A collapsed subtree can still contain a known match.
 struct CoverageRowItem: Identifiable {
     let node: BackupTreeNode
@@ -352,6 +376,8 @@ struct CoverageRowItem: Identifiable {
             switch mode {
             case "Excluded": return [.excluded, .notBackedUp, .unverified].contains(node.state)
             case "Pending": return node.state == .pending
+            case "Included": return node.state == .included
+            case "Verified": return node.state == .verified
             default: return true
             }
         }
@@ -363,12 +389,28 @@ struct CoverageRowItem: Identifiable {
             if filtering || open { children?.forEach { walk($0, depth + 1) } }
             guard filtering else { return }
             // Leave unexplored branches reachable without launching a recursive disk walk.
-            let unexplored = query.isEmpty && node.isExpandable && children == nil
+            let unexplored = (mode == "Pending" || mode == "Excluded") && query.isEmpty && node.isExpandable && children == nil
                 && (mode != "Pending" || ![.excluded, .notBackedUp, .mirrored].contains(node.state))
             if result.count == index + 1, !matches(node), !unexplored { result.removeLast() }
             else if !open { result.removeSubrange((index + 1)..<result.count) }
         }
         walk(tree, 0)
+        return result
+    }
+}
+
+extension ExclusionGroup {
+    /// Highlight known exclusions immediately. Only Count Items walks unopened folders.
+    func loadedMatches(tree: BackupTreeNode, loaded: [String: [BackupTreeNode]]) -> ExclusionCounter.Result {
+        var result = ExclusionCounter.Result()
+        func visit(_ node: BackupTreeNode) {
+            if let index = node.exclusionRule, ruleIndexes.contains(index), let key = node.key {
+                result.record(key, group: id, pathLimit: ExclusionCounter.pathLimit)
+                return
+            }
+            (node.fixedChildren ?? loaded[node.id])?.forEach(visit)
+        }
+        visit(tree)
         return result
     }
 }
@@ -416,12 +458,22 @@ struct CoverageView: View {
     @State private var groups: [ExclusionGroup] = []
     @State private var countEntry: ExclusionCounter.Cache.Entry?
     @State private var countTask: Task<Void, Never>?
+    @State private var compact = false
+    @State private var showingExclusions = true
+    @State private var ruleQuery = ""
+    @State private var important: [ExcludeRules.ImportantExclusion] = []
+    @State private var showingImportant = true
+    @State private var inspectVersion = UUID()
     @State private var selectedExclusion: Int?
+    @State private var loadedMatches = ExclusionCounter.Result()
+    @State private var checkRequest: CoverageCheck.Request?
+    @State private var verifiedSnapshot: String?
     @State private var matches = ExclusionMatches()
     @State private var revealError = false
     @State private var editingSettings = false
     @State private var verified: Set<String> = []
     @State private var checkVersion = UUID()
+    @State private var nestedVerified = 0
     @State private var generation = UUID()
     @State private var query = ""
     @State private var mode = "All"
@@ -442,53 +494,35 @@ struct CoverageView: View {
     }
 
     var body: some View {
-        ScrollViewReader { proxy in
-            List {
-                if let settings {
-                    CoverageCheck(snapshot: latest, evidence: CoverageEvidence(
-                        configured: settings.configured, home: settings.home, snapshotPaths: latest.map { Set($0.paths) },
-                        snapshotTime: latest?.time, rules: rules
-                    )) { path, found in
-                        if found { verified.insert(path) } else { verified.remove(path) }
-                        checkVersion = UUID()
-                    }
-                    .id(TreeInputID(settings: settings, snapshot: latest?.id))
-                    if let problem = rules.problem {
-                        Label(problem, systemImage: "exclamationmark.triangle").foregroundStyle(.orange)
-                    }
-                    if settings.roots.isEmpty {
-                        Label("No backup folders could be read from backup-paths.", systemImage: "exclamationmark.triangle")
-                    }
-                    importantExclusions(settings)
-                }
-                Section {
-                    ForEach(rows) { row in
-                        CoverageRow(node: row.node, depth: row.depth, isExpanded: row.expanded,
-                                    isLoading: loading.contains(row.id), isEmpty: loaded[row.id]?.isEmpty == true,
-                                    highlight: highlight(of: row.node),
-                                    current: matches.current != nil && row.node.key == matches.current) { toggle(row) }
-                            .id(row.id)
-                    }
-                } header: {
-                    CoverageHeader(tree: tree, latest: latest).textCase(nil)
-                }
-                ExclusionsSection(groups: groups, entry: countEntry, counting: countTask != nil,
-                                  available: rules.problem == nil && settings?.roots.isEmpty == false,
-                                  rules: rules, selected: $selectedExclusion, edit: { editingSettings = true },
-                                  count: count, cancel: cancelCount)
-            }
-            .listStyle(.inset(alternatesRowBackgrounds: true))
-            .safeAreaInset(edge: .top) { matchControls }
-            .task(id: RevealID(generation: generation, path: matches.current)) {
-                guard let target = await reveal(), !Task.isCancelled else { return }
-                await Task.yield()
-                if !Task.isCancelled { proxy.scrollTo(target, anchor: .center) }
-            }
+        VStack(spacing: 0) {
+            header
+            matchControls
+            Divider()
+            folderList
+        }
+        .onGeometryChange(for: Bool.self) { $0.size.width < 355 } action: { compact = $0 }
+        .inspector(isPresented: $showingExclusions) {
+            ExclusionsSection(groups: groups, entry: countEntry, counting: countTask != nil,
+                              available: canCount, rules: rules, selected: $selectedExclusion,
+                              query: $ruleQuery, inspectVersion: inspectVersion,
+                              edit: { editingSettings = true }, count: count, cancel: cancelCount)
+                .inspectorColumnWidth(min: 280, ideal: 330, max: 420)
         }
         .task(id: model.refreshedAt) { refreshSettings() }
-        .onChange(of: latest?.id) { verified.removeAll(); tree = nil }
+        .onChange(of: latest?.id) {
+            verified.removeAll()
+            tree = nil
+            checkRequest = nil
+            if mode == "Verified" { mode = "All" }
+        }
         .task(id: TreeInput(settings: settings, snapshot: latest, checkVersion: checkVersion)) { await rebuild() }
-        .onChange(of: selectedExclusion) { selectMatches() }
+        .onChange(of: selectedExclusion) {
+            if selectedExclusion != nil {
+                mode = "All"
+                query = ""
+            }
+            selectMatches()
+        }
         .onChange(of: mode) { collapsed.removeAll() }
         .onChange(of: query) { collapsed.removeAll() }
         .onDisappear { cancelCount() }
@@ -498,8 +532,73 @@ struct CoverageView: View {
         .navigationTitle("Coverage")
         .searchable(text: $query, prompt: "Filter loaded folders and files")
         .toolbar {
-            Picker("Show", selection: $mode) {
-                ForEach(["All", "Excluded", "Pending"], id: \.self) { Text($0) }
+            Button { showingExclusions.toggle() } label: {
+                Label("Exclusions", systemImage: "line.3.horizontal.decrease.circle").labelStyle(.titleAndIcon)
+            }
+            .help("Show or hide exclusion rules")
+            .accessibilityValue(showingExclusions ? "Shown" : "Hidden")
+        }
+    }
+
+    private var canCount: Bool { rules.problem == nil && settings?.roots.isEmpty == false }
+
+    private var header: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            CoverageHeader(summary: CoverageSummary(tree: tree), nestedVerified: nestedVerified, latest: latest, mode: $mode)
+            if let settings {
+                CoverageCheck(compact: compact, snapshot: latest, evidence: CoverageEvidence(
+                    configured: settings.configured, home: settings.home, snapshotPaths: latest.map { Set($0.paths) },
+                    snapshotTime: latest?.time, rules: rules
+                ), request: $checkRequest) { path, found in
+                    verifiedSnapshot = latest?.id
+                    if found {
+                        verified.insert(path)
+                        expanded.formUnion(ExclusionMatches([path]).route(home: settings.home).dropLast())
+                    } else {
+                        verified.remove(path)
+                    }
+                    checkVersion = UUID()
+                }
+                .id(TreeInputID(settings: settings, snapshot: latest?.id))
+                if let problem = rules.problem {
+                    Label(problem, systemImage: "exclamationmark.triangle").foregroundStyle(.orange)
+                }
+                if settings.roots.isEmpty {
+                    Label("No backup folders could be read from backup-paths.", systemImage: "exclamationmark.triangle")
+                }
+                importantExclusions
+            }
+        }
+        .font(.callout)
+        .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
+        .padding(.horizontal, 12).padding(.vertical, 10)
+        .background(.bar)
+    }
+
+    private var folderList: some View {
+        ScrollViewReader { proxy in
+            List(rows) { row in
+                CoverageRow(node: row.node, depth: row.depth, compact: compact, isExpanded: row.expanded,
+                            isLoading: loading.contains(row.id), isEmpty: loaded[row.id]?.isEmpty == true,
+                            highlight: highlight(of: row.node),
+                            current: matches.current != nil && row.node.key == matches.current) { toggle(row) }
+                    .contextMenu {
+                        if let url = row.node.url {
+                            Button("Check in Snapshot") { checkRequest = .init(url: url) }
+                            Button("Reveal in Finder") { NSWorkspace.shared.activateFileViewerSelecting([url]) }
+                            Button("Copy Path") {
+                                NSPasteboard.general.clearContents()
+                                NSPasteboard.general.setString(url.path(percentEncoded: false), forType: .string)
+                            }
+                        }
+                    }
+                    .id(row.id)
+            }
+            .listStyle(.inset(alternatesRowBackgrounds: true))
+            .task(id: RevealID(generation: generation, path: matches.current)) {
+                guard let target = await reveal(), !Task.isCancelled else { return }
+                await Task.yield()
+                if !Task.isCancelled { proxy.scrollTo(target, anchor: .center) }
             }
         }
     }
@@ -514,43 +613,103 @@ struct CoverageView: View {
         let snapshot: String?
     }
 
-    @ViewBuilder private func importantExclusions(_ settings: CoverageSettings) -> some View {
-        let important = rules.importantExclusions(home: settings.home)
-        if !important.isEmpty {
-            VStack(alignment: .leading, spacing: 4) {
-                Label("Important exclusions", systemImage: "exclamationmark.triangle").font(.headline)
-                Text(important.joined(separator: ", ")).textSelection(.enabled)
-                Text("App sandboxes are often skipped to avoid repeated uploads of caches and temporary files. Some apps keep their only copy of your data there. Inspect these folders and use Check in Snapshot on important files before relying on a backup.")
-                    .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+    @ViewBuilder private var importantExclusions: some View {
+        if let first = important.first {
+            VStack(alignment: .leading, spacing: 3) {
+                HStack(spacing: 5) {
+                    Button { showingImportant.toggle() } label: {
+                        Image(systemName: showingImportant ? "chevron.down" : "chevron.right")
+                            .frame(width: 14, height: 16)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(showingImportant ? "Collapse important exclusions" : "Expand important exclusions")
+                    Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text("Important exclusions").fontWeight(.medium).lineLimit(2).fixedSize(horizontal: false, vertical: true)
+                        if showingImportant && !compact { importantPaths }
+                    }
+                    Spacer(minLength: 0)
+                    if important.count == 1 {
+                        Button("Inspect") { inspect(first) }
+                    } else {
+                        Menu("Inspect") {
+                            ForEach(important) { item in Button(item.path) { inspect(item) } }
+                        }.fixedSize()
+                    }
+                }
+                if compact && showingImportant { importantPaths }
             }
+            .controlSize(.small).padding(6)
+            .background(.orange.opacity(0.12), in: .rect(cornerRadius: 7))
+        }
+    }
+
+    private var importantPaths: some View {
+        Text(important.map(\.path).joined(separator: ", ") + " · May contain unique files")
+            .font(.caption).lineLimit(2).help(important.map(\.path).joined(separator: "\n"))
+    }
+
+    private func inspect(_ item: ExcludeRules.ImportantExclusion) {
+        ruleQuery = ""
+        showingExclusions = true
+        selectedExclusion = item.groupID
+        inspectVersion = UUID()
+        // Only the Library callouts sit below the top level. Materialize that one folder
+        // so Inspect can reveal the skipped row even before the first count.
+        if countEntry == nil, item.path.hasPrefix("~/Library/"),
+           let library = tree?.fixedChildren?.first(where: { $0.id == "home/Library" }),
+           library.isExpandable, library.state != .excluded {
+            Task { _ = await load(library) }
         }
     }
 
     @ViewBuilder private var matchControls: some View {
-        if let selectedExclusion {
-            HStack {
-                Text(groups.first { $0.id == selectedExclusion }?.reason ?? "Exclusion").lineLimit(1)
-                Spacer()
-                if matches.current != nil {
-                    if revealError { Text("Path unavailable. Recount to refresh.").foregroundStyle(.secondary) }
-                    Text("Match \(matches.index + 1) of \(matches.paths.count)").monospacedDigit()
-                    Button("Previous match") { matches.move(-1) }.disabled(matches.paths.count < 2)
-                    Button("Next match") { matches.move(1) }.disabled(matches.paths.count < 2)
-                } else if countTask != nil {
-                    Button("Cancel", action: cancelCount)
-                } else if countEntry == nil {
-                    Button("Count excluded items", action: count)
-                } else {
-                    Text("No matches found")
+        if let selectedExclusion, let group = groups.first(where: { $0.id == selectedExclusion }) {
+            VStack(alignment: .leading, spacing: 4) {
+                HStack {
+                    Text(ExcludeRules.shortReason(group.reason)).lineLimit(1).help(group.reason)
+                    Spacer(minLength: 0)
+                    if countTask != nil {
+                        Button("Cancel", action: cancelCount)
+                    } else if countEntry == nil {
+                        Button("Count Items", action: count).disabled(!canCount)
+                    } else if matches.current == nil {
+                        Text(group.partial ? "No known matches" : "No matches found")
+                    }
+                    Button("Clear") { self.selectedExclusion = nil }
                 }
-                Button("Clear") { self.selectedExclusion = nil }
-            }.controlSize(.small).padding(8).background(.bar)
+                if matches.current != nil {
+                    let layout = compact ? AnyLayout(VStackLayout(alignment: .leading, spacing: 3)) : AnyLayout(HStackLayout())
+                    layout {
+                        Text("\(matches.index + 1) of \(matches.paths.count)").monospacedDigit()
+                            .accessibilityLabel("Match \(matches.index + 1) of \(matches.paths.count)")
+                        HStack(spacing: 4) {
+                            Button("Previous match") { matches.move(-1) }
+                            Button("Next match") { matches.move(1) }
+                        }.disabled(matches.paths.count < 2)
+                    }
+                    if revealError { Text("Path unavailable. Recount to refresh.").foregroundStyle(.secondary) }
+                }
+            }
+            .font(.caption).controlSize(.small)
+            .padding(.horizontal, 12).padding(.bottom, 8).background(.bar)
         }
     }
 
-    private func selectMatches() {
+    private func selectMatches(keepingCurrent: Bool = false) {
         revealError = false
-        matches = ExclusionMatches(selectedExclusion.flatMap { countEntry?.result.skipped[$0] } ?? [])
+        let current = keepingCurrent ? matches.current : nil
+        loadedMatches = ExclusionCounter.Result()
+        guard let group = groups.first(where: { $0.id == selectedExclusion }) else {
+            matches = ExclusionMatches()
+            return
+        }
+        if countEntry == nil, let tree {
+            loadedMatches = group.loadedMatches(tree: tree, loaded: loaded)
+        }
+        let result = countEntry?.result ?? loadedMatches
+        matches = ExclusionMatches(result.skipped[group.id] ?? [])
+        if let current, let index = matches.paths.firstIndex(of: current) { matches.index = index }
     }
 
     private func reveal() async -> String? {
@@ -571,7 +730,8 @@ struct CoverageView: View {
     }
 
     private func highlight(of node: BackupTreeNode) -> RowHighlight? {
-        guard let selected = selectedExclusion, let result = countEntry?.result else { return nil }
+        guard let selected = selectedExclusion else { return nil }
+        let result = countEntry?.result ?? loadedMatches
         if let children = node.fixedChildren {
             return children.contains { highlight(of: $0) != nil } ? .contains : nil
         }
@@ -586,7 +746,9 @@ struct CoverageView: View {
         selectedExclusion = nil
         tree = nil
         settings = current
+        checkRequest = nil
         rules = current.rules
+        important = rules.importantGroups(home: current.home)
         countEntry = ExclusionCounter.Cache.shared.lookup(current)
         groups = countEntry?.result.applying(to: rules.groups) ?? rules.groups
     }
@@ -629,56 +791,120 @@ struct CoverageView: View {
         let children = await Task.detached { BackupTreeNode.loadChildren(of: node) }.value
         guard generation == version else { return [] }
         loading.remove(node.id)
+        if loaded[node.id] == nil { nestedVerified += children.count { $0.state == .verified } }
         loaded[node.id] = children
+        if selectedExclusion != nil, countEntry == nil, children.contains(where: { $0.exclusionRule != nil }) {
+            selectMatches(keepingCurrent: true)
+        }
         return children
     }
 
     private func rebuild() async {
         guard let settings else { return }
         let snapshot = latest
-        let rebuilt = await Task.detached { [rules, verified] in
+        let confirmed: Set<String> = verifiedSnapshot == snapshot?.id ? verified : []
+        let rebuilt = await Task.detached { [rules] in
             BackupTreeNode.build(configured: settings.configured, snapshotPaths: snapshot.map { Set($0.paths) },
-                                 home: settings.home, rules: rules, snapshotTime: snapshot?.time, verifiedPaths: verified)
+                                 home: settings.home, rules: rules, snapshotTime: snapshot?.time, verifiedPaths: confirmed)
         }.value
         guard !Task.isCancelled else { return }
         generation = UUID()
         tree = rebuilt
         loaded = [:]
+        nestedVerified = 0
         loading = []
+        if selectedExclusion != nil, countEntry == nil { selectMatches() }
         var queue = tree?.fixedChildren ?? []
         while let node = queue.popLast(), !Task.isCancelled {
             guard expanded.contains(node.id) else { continue }
             queue.append(contentsOf: await load(node))
         }
+        if !Task.isCancelled, mode == "Verified", CoverageSummary(tree: tree).verified + nestedVerified == 0 {
+            mode = "All"
+        }
+    }
+}
+
+private struct CoveragePill: ButtonStyle {
+    let active: Bool
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .font(.callout.weight(.medium)).monospacedDigit()
+            .padding(.horizontal, 8).padding(.vertical, 4)
+            .foregroundStyle(active ? Color.white : Color.primary)
+            .background(active ? Color.accentColor : Color.secondary.opacity(0.12), in: Capsule())
+            .contentShape(Capsule())
+            .opacity(configuration.isPressed ? 0.65 : 1)
+            .accessibilityAddTraits(active ? .isSelected : [])
     }
 }
 
 private struct CoverageHeader: View {
-    let tree: BackupTreeNode?
+    let summary: CoverageSummary
+    let nestedVerified: Int
     let latest: Snapshot?
+    @Binding var mode: String
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 5) {
-            if let latest {
-                Label("Latest snapshot \(latest.shortID) · \(Format.clock(latest.time)) (\(Format.relative(latest.time).lowercased()))",
-                      systemImage: "camera.aperture")
-            } else {
-                Text("No confirmed snapshot for this Mac. Coverage is unverified.")
+        if let latest {
+            Label("Latest snapshot \(latest.shortID) · \(Format.clock(latest.time)) (\(Format.relative(latest.time).lowercased()))",
+                  systemImage: "camera.aperture")
+                .fontWeight(.medium)
+        } else {
+            Text("No confirmed snapshot for this Mac. Coverage is unverified.")
+        }
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: 5) { leadingFilters; trailingFilters }.fixedSize()
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(spacing: 4) { leadingFilters }
+                HStack(spacing: 4) { trailingFilters }
             }
-            if let children = tree?.fixedChildren {
-                let topLevel = children.flatMap { $0.fixedChildren ?? [$0] }
-                let summary = [BackupTreeNode.Coverage.verified, .included, .pending, .unverified].compactMap { state -> String? in
-                    let count = topLevel.filter {
-                        state == .unverified ? [.excluded, .notBackedUp, .unverified].contains($0.state) : $0.state == state
-                    }.count
-                    return count > 0 ? "\(count) \(state.tag ?? "")" : nil
+        }
+        .help("Counts reflect top-level items. Verified also counts checked paths inside loaded folders. Excluded includes unverified items.")
+    }
+
+    @ViewBuilder private var leadingFilters: some View {
+        pill("All")
+        pill("Included", summary.included)
+        if summary.verified + nestedVerified > 0 { pill("Verified", summary.verified + nestedVerified) }
+    }
+
+    @ViewBuilder private var trailingFilters: some View {
+        pill("Pending", summary.pending)
+        pill("Excluded", summary.excluded)
+    }
+
+    private func pill(_ name: String, _ count: Int? = nil) -> some View {
+        Button(count.map { "\(name) (\($0))" } ?? name) { mode = name }
+            .buttonStyle(CoveragePill(active: mode == name))
+    }
+}
+
+struct CoverageBadge: View {
+    let state: BackupTreeNode.Coverage
+    let detail: String?
+
+    var body: some View {
+        if state == .included || state == .mirrored || state == .partial {
+            Text(state == .partial ? "Partially included" : state.tag ?? "")
+                .font(.caption).foregroundStyle(.secondary)
+        } else if let tag = state.tag {
+            HStack(spacing: 4) {
+                switch state {
+                case .verified: Image(systemName: "checkmark.circle.fill").foregroundStyle(.green)
+                case .pending: Image(systemName: "clock.fill").foregroundStyle(.orange)
+                default:
+                    if detail?.hasPrefix("Unreadable") == true {
+                        Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
+                    }
                 }
-                if !summary.isEmpty {
-                    Text("Top level · " + summary.joined(separator: " · ")).font(.caption).monospacedDigit()
-                }
-                Text("Check a path to verify it. A folder match confirms only the folder itself.")
-                    .font(.caption).foregroundStyle(.secondary)
+                Text(tag)
             }
+            .font(.caption.weight(.medium))
+            .foregroundStyle(state == .pending || state == .verified ? Color.primary : Color.secondary)
+            .padding(.horizontal, 7).padding(.vertical, 3)
+            .background(state.tint.opacity(0.13), in: Capsule())
         }
     }
 }
@@ -687,6 +913,7 @@ private struct CoverageHeader: View {
 private struct CoverageRow: View {
     let node: BackupTreeNode
     let depth: Int
+    let compact: Bool
     let isExpanded: Bool
     let isLoading: Bool
     let isEmpty: Bool
@@ -695,33 +922,37 @@ private struct CoverageRow: View {
     let toggle: () -> Void
 
     var body: some View {
-        HStack(spacing: 6) {
-            Color.clear.frame(width: CGFloat(depth) * 18, height: 1)
-            Group {
-                if isLoading {
-                    ProgressView().controlSize(.mini)
-                } else {
-                    Image(systemName: "chevron.right")
-                        .font(.system(size: 10, weight: .semibold))
-                        .foregroundStyle(.secondary)
-                        .rotationEffect(.degrees(isExpanded ? 90 : 0))
-                        .opacity(node.isExpandable && !(isExpanded && isEmpty) ? 1 : 0)
+        VStack(alignment: .leading, spacing: 2) {
+            HStack(spacing: 6) {
+                Color.clear.frame(width: CGFloat(min(depth, compact ? 3 : 8)) * (compact ? 8 : 18), height: 1)
+                Group {
+                    if isLoading {
+                        ProgressView().controlSize(.mini)
+                    } else {
+                        Image(systemName: "chevron.right")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(.secondary)
+                            .rotationEffect(.degrees(isExpanded ? 90 : 0))
+                            .opacity(node.isExpandable && !(isExpanded && isEmpty) ? 1 : 0)
+                    }
                 }
-            }
-            .frame(width: 14, height: 14)
-            Image(systemName: node.isFile ? "doc" : node.state.folderSymbol)
-                .foregroundStyle(node.state.tint)
-                .frame(width: 20)
-            VStack(alignment: .leading, spacing: 1) {
-                Text(node.name).foregroundStyle(node.coverage == .notBackedUp || node.coverage == .excluded ? .secondary : .primary)
-                if let detail = node.detail {
-                    Text(detail).font(.caption).foregroundStyle(.secondary).lineLimit(1).truncationMode(.tail).help(detail)
+                .frame(width: 14, height: 14)
+                Image(systemName: node.isFile ? "doc" : node.state.folderSymbol)
+                    .foregroundStyle(node.state.tint)
+                    .frame(width: 20)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(node.name).lineLimit(1).truncationMode(.middle).help(node.name)
+                        .foregroundStyle(node.coverage == .notBackedUp || node.coverage == .excluded ? .secondary : .primary)
+                    if let detail = node.detail {
+                        Text(detail).font(.caption).foregroundStyle(.secondary).lineLimit(1).truncationMode(.tail).help(detail)
+                    }
                 }
+                Spacer(minLength: 0)
+                if current { Image(systemName: "scope").accessibilityLabel("Current match") }
+                if !compact { CoverageBadge(state: node.state, detail: node.detail).fixedSize() }
             }
-            Spacer(minLength: 12)
-            if current { Image(systemName: "scope").accessibilityLabel("Current match") }
-            if let tag = node.statusLabel {
-                Text(tag).font(.caption).foregroundStyle(node.state.tint).fixedSize()
+            if compact {
+                CoverageBadge(state: node.state, detail: node.detail).padding(.leading, 26)
             }
         }
         .padding(.vertical, 2)
@@ -1009,8 +1240,6 @@ struct ExcludeRules: Sendable {
     }
 }
 
-/// The "Exclusions" section under the Coverage tree: every block of the excludes file in plain
-/// words, with how many folders or files it skips. The button at the right of a block highlights the matching rows.
 private struct ExclusionsSection: View {
     @Environment(BackupModel.self) private var model
     @State private var showUnused = false
@@ -1019,111 +1248,156 @@ private struct ExclusionsSection: View {
     let counting: Bool
     let available: Bool
     let rules: ExcludeRules
-    private var unreadable: [String] { rules.unreadablePatterns }
     @Binding var selected: Int?
+    @Binding var query: String
+    let inspectVersion: UUID
     let edit: () -> Void
     let count: () -> Void
     let cancel: () -> Void
 
+    private var visible: [ExclusionGroup] {
+        groups.filter { group in
+            group.matchesSearch(query) && (showUnused || !query.isEmpty || group.partial || group.matches != 0
+                || group.id == selected || !group.invalidPatterns.isEmpty)
+        }
+    }
+
     var body: some View {
-        Section {
-            if rules.fileUnavailable {
-                Text("Exclusions unavailable").foregroundStyle(.secondary)
-            } else if groups.isEmpty {
-                Text("No skip rules in the excludes file. Folders a build tool marked as a cache (CACHEDIR.TAG) are still skipped.")
-                    .foregroundStyle(.secondary)
-            } else {
+        VStack(spacing: 0) {
+            VStack(alignment: .leading, spacing: 8) {
+                HStack {
+                    Text("Exclusions").font(.headline)
+                    Spacer()
+                    Button("Edit Rules…", action: edit)
+                        .disabled(model.settingsBusy)
+                        .help(model.settingsBusy ? "Wait for the current job to finish before editing." : "Edit skip rules")
+                }
                 HStack {
                     if counting {
                         ProgressView().controlSize(.small)
                         Text("Counting…")
                         Button("Cancel", action: cancel)
                     } else {
-                        Button(entry == nil ? "Count excluded items" : "Recount", action: count)
-                            .disabled(!available)
+                        Button(entry == nil ? "Count Items" : "Recount", action: count)
+                            .disabled(!available || groups.isEmpty)
                     }
-                    if let entry {
-                        Text("Last counted \(entry.countedAt.formatted(date: .abbreviated, time: .standard))")
-                            .font(.caption).foregroundStyle(.secondary)
+                    Spacer()
+                    if selected != nil {
+                        Button("Clear highlight") { selected = nil }.buttonStyle(.link)
                     }
                 }
-                if let result = entry?.result, result.unreadableCount > 0 {
-                    Label("Unreadable folders: \(result.unreadableCount). Counts are partial.", systemImage: "exclamationmark.triangle")
+                if let entry {
+                    Text("Last counted \(entry.countedAt.formatted(date: .abbreviated, time: .standard))")
+                        .font(.caption).foregroundStyle(.secondary)
                 }
+                HStack {
+                    Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
+                    TextField("Filter rules or patterns", text: $query).textFieldStyle(.plain)
+                    if !query.isEmpty {
+                        Button("Clear search", systemImage: "xmark.circle.fill") { query = "" }
+                            .buttonStyle(.plain).labelStyle(.iconOnly)
+                    }
+                }
+                .padding(6).background(.quaternary, in: .rect(cornerRadius: 7))
                 if groups.contains(where: { $0.matches == 0 && !$0.partial }) {
                     Toggle("Show rules with no matches", isOn: $showUnused)
                 }
-                ForEach(groups.filter { showUnused || $0.partial || $0.matches != 0 || $0.id == selected || !$0.invalidPatterns.isEmpty }) { group in
-                    DisclosureGroup {
-                        ForEach(group.patterns, id: \.self) { pattern in
-                            if group.invalidPatterns.contains(pattern) {
-                                Label { Text(pattern).font(.callout.monospaced()).textSelection(.enabled) } icon: {
-                                    Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
-                                }
-                                .help("restic cannot read this pattern and stops with an error")
-                                .accessibilityLabel("\(pattern), a pattern restic cannot read")
-                            } else {
-                                Text(pattern).font(.callout.monospaced()).foregroundStyle(.secondary).textSelection(.enabled)
-                            }
+            }.controlSize(.small).padding(12)
+            Divider()
+            ScrollViewReader { proxy in
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 8) {
+                        notices
+                        let filtered = visible
+                        if filtered.isEmpty && !groups.isEmpty {
+                            Text(query.isEmpty ? "No matching items. Show rules with no matches to see all rules."
+                                               : "No rules match your search.").foregroundStyle(.secondary)
                         }
-                    } label: {
-                        HStack {
-                            HStack {
-                                Text(group.reason)
-                                Spacer(minLength: 12)
-                                Text(countText(group)).font(.callout).foregroundStyle(.secondary).monospacedDigit()
-                            }
-                            Spacer(minLength: 8)
-                            Button {
-                                selected = selected == group.id ? nil : group.id
-                            } label: {
-                                Image(systemName: selected == group.id ? "scope" : "smallcircle.filled.circle")
-                                    .foregroundStyle(selected == group.id ? Color.accentColor : Color.secondary)
-                            }
-                            .buttonStyle(.borderless)
-                            .disabled(!available)
-                            .help(selected == group.id ? "Stop highlighting the rows this block skips" : "Highlight the rows this block skips")
-                            .accessibilityLabel(selected == group.id ? "Stop highlighting" : "Highlight matching rows")
+                        ForEach(filtered) { group in
+                            ruleCard(group).id(group.id)
                         }
-                    }
-                    .listRowBackground(selected == group.id ? Color.accentColor.opacity(0.18) : nil)
-                    .accessibilityAddTraits(selected == group.id ? .isSelected : [])
+                    }.frame(maxWidth: .infinity, alignment: .leading).padding(10)
+                }
+                .task(id: inspectVersion) {
+                    guard let selected else { return }
+                    await Task.yield()
+                    proxy.scrollTo(selected, anchor: .center)
                 }
             }
-        } header: {
-            HStack {
-                Text("Exclusions")
-                Spacer()
-                if selected != nil {
-                    Button("Clear highlight") { selected = nil }.buttonStyle(.link)
-                }
-                Button("Edit…", action: edit).buttonStyle(.link)
-                    .disabled(model.settingsBusy)
-                    .help(model.settingsBusy ? "Wait for the current job to finish before editing." : "Edit skip rules")
-            }
-            .textCase(nil)
-        } footer: {
-            VStack(alignment: .leading, spacing: 4) {
-                if !unreadable.isEmpty {
-                    Label("restic stops on a pattern it cannot read, so a backup fails until it is fixed. Use Edit… to correct: \(unreadable.joined(separator: ", "))",
-                          systemImage: "exclamationmark.triangle.fill")
-                        .foregroundStyle(.orange)
-                        .textSelection(.enabled)
-                }
-                if entry?.result.truncated == true {
-                    Text("Counting stopped at the scan limit. More items may be excluded.")
-                }
-                if groups.contains(where: \.partial) {
-                    Text("Partial results may omit matches from counts or navigation.")
-                }
-            }
-            .font(.caption).foregroundStyle(.secondary)
         }
     }
 
-    private func countText(_ group: ExclusionGroup) -> String {
-        guard let matches = group.matches else { return "" }
-        if group.partial { return "\(matches.formatted()) · Partial" }
-        return "\(matches) item\(matches == 1 ? "" : "s")"
+    @ViewBuilder private var notices: some View {
+        if rules.fileUnavailable {
+            Text("Exclusions unavailable").foregroundStyle(.secondary)
+        } else if groups.isEmpty {
+            Text("No skip rules. Folders marked as a cache (CACHEDIR.TAG) are still skipped.").foregroundStyle(.secondary)
+        }
+        if !rules.unreadablePatterns.isEmpty {
+            warning("Backups fail until these invalid patterns are fixed in Edit Rules…\n" + rules.unreadablePatterns.joined(separator: "\n"))
+        }
+        if let result = entry?.result, result.unreadableCount > 0 {
+            warning("\(result.unreadableCount) unreadable folders. Counts are partial.")
+        }
+        if entry?.result.truncated == true {
+            warning("Counting stopped at the scan limit. More items may be excluded.")
+        }
+        if groups.contains(where: \.partial) {
+            Text("Partial results may omit matches from counts or navigation.").font(.caption).foregroundStyle(.secondary)
+        }
+    }
+
+    private func warning(_ message: String) -> some View {
+        Label { Text(message).textSelection(.enabled) } icon: {
+            Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
+        }.font(.callout)
+    }
+
+    private func ruleCard(_ group: ExclusionGroup) -> some View {
+        let active = selected == group.id
+        let title = ExcludeRules.shortReason(group.reason)
+        return VStack(alignment: .leading, spacing: 6) {
+            HStack(alignment: .top) {
+                Text(title).font(.callout.weight(.medium)).fixedSize(horizontal: false, vertical: true)
+                Spacer(minLength: 0)
+                if let count = group.matches {
+                    Text(group.partial ? "\(count.formatted()) · Partial" : "\(count.formatted()) item\(count == 1 ? "" : "s")")
+                        .font(.caption).monospacedDigit().fixedSize()
+                        .padding(.horizontal, 6).padding(.vertical, 3)
+                        .background(.quaternary, in: Capsule())
+                }
+            }
+            if group.reason != title {
+                Text(group.reason).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            }
+            ZStack(alignment: .topTrailing) {
+                DisclosureGroup {
+                    ForEach(group.patterns.indices, id: \.self) { index in
+                        let pattern = group.patterns[index]
+                        HStack(alignment: .top) {
+                            if group.invalidPatterns.contains(pattern) {
+                                Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
+                                    .accessibilityLabel("Invalid pattern")
+                            }
+                            Text(pattern).font(.callout.monospaced()).textSelection(.enabled)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }.frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                } label: {
+                    Text("\(group.patterns.count) pattern\(group.patterns.count == 1 ? "" : "s")")
+                        .font(.callout).foregroundStyle(.secondary).frame(minHeight: 24)
+                }.frame(maxWidth: .infinity, alignment: .leading)
+                Button { selected = active ? nil : group.id } label: {
+                    Label(active ? "Highlighting" : "Highlight", systemImage: "scope")
+                }
+                .buttonStyle(CoveragePill(active: active)).fixedSize()
+                .disabled(!available && !active)
+                .help(active ? "Clear highlight" : "Highlight loaded matches. Count Items to find more.")
+            }
+        }
+        .padding(10)
+        .background(active ? Color.accentColor.opacity(0.12) : Color(nsColor: .controlBackgroundColor),
+                    in: .rect(cornerRadius: 9))
+        .accessibilityAddTraits(active ? .isSelected : [])
     }
 }

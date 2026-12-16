@@ -14,6 +14,12 @@ struct ExclusionGroup: Identifiable, Sendable {
     var partial = false
     /// Patterns restic cannot read (it refuses to run with them).
     var invalidPatterns: [String] = []
+
+    func matchesSearch(_ query: String) -> Bool {
+        let term = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        return term.isEmpty || reason.localizedCaseInsensitiveContains(term)
+            || patterns.contains { $0.localizedCaseInsensitiveContains(term) }
+    }
 }
 
 extension ExcludeRules {
@@ -223,14 +229,26 @@ enum ExclusionCounter {
 }
 
 extension ExcludeRules {
+    struct ImportantExclusion: Identifiable {
+        let path: String
+        let groupID: Int
+        var id: String { path }
+    }
+
     /// Evaluate active rules (including later exceptions) without walking the user's files.
     func importantExclusions(home: URL) -> [String] {
+        importantGroups(home: home).map(\.path)
+    }
+
+    func importantGroups(home: URL) -> [ImportantExclusion] {
+        let prepared = preparedRules()
         let folders = ["Library/Containers", "Library/Group Containers", "Library/Application Support",
                        "Library/Mail", "Library/Messages", "Documents", "Desktop", "Pictures", "Movies", "Music"]
         return folders.compactMap { folder in
             let path = home.appending(path: folder, directoryHint: .isDirectory).path
-            guard let index = decidingRule(forPath: path), !rules[index].invalid else { return nil }
-            return "~/" + folder
+            guard let index = decidingRule(prepared: prepared, pathParts: Self.split(Self.canonical(path))),
+                  !rules[index].invalid, let groupID = prepared[index].group else { return nil }
+            return ImportantExclusion(path: "~/" + folder, groupID: groupID)
         }
     }
 }

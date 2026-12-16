@@ -454,6 +454,60 @@ import Testing
         #expect(try data().state == .unverified)
     }
 
+    @Test func summaryCountsTopLevelStatesWithoutDoubleCountingTheHiddenGroup() {
+        let tree = BackupTreeNode(id: "home", name: "Home", coverage: .home, fixedChildren: [
+            .init(id: "projects", name: "Projects", coverage: .partial, inherits: .included),
+            .init(id: "pictures", name: "Pictures", coverage: .verified),
+            .init(id: "music", name: "Music", coverage: .pending),
+            .init(id: "other", name: "Other", coverage: .notBackedUp),
+            .init(id: "hidden", name: "Hidden", coverage: .partial, fixedChildren: [
+                .init(id: "cache", name: ".cache", coverage: .excluded),
+                .init(id: "unknown", name: ".unknown", coverage: .unverified),
+                .init(id: "notes", name: ".notes", coverage: .included),
+                .init(id: "config", name: ".config", coverage: .mirrored)
+            ])
+        ])
+        let counts = CoverageSummary(tree: tree)
+        #expect(counts.included == 2)
+        #expect(counts.verified == 1)
+        #expect(counts.pending == 1)
+        #expect(counts.excluded == 3)
+        #expect(CoverageSummary(tree: nil).verified == 0)
+    }
+
+    @Test func highlightBeforeCountingUsesOnlyLoadedMatchesAndTheirAncestors() throws {
+        let fixture = try Fixture()
+        defer { fixture.remove() }
+        let (tree, rules) = try wholeHome(fixture)
+        let group = try #require(rules.groups.first { $0.reason == "Cache" })
+        let library = try child(tree, "Library")
+        #expect(group.loadedMatches(tree: tree, loaded: [:]).skipped.isEmpty)
+        let children = BackupTreeNode.loadChildren(of: library)
+        let result = group.loadedMatches(tree: tree, loaded: [library.id: children])
+        let key = try #require(children.first { $0.name == "Caches" }?.key)
+        #expect(result.skipped[group.id] == [key])
+        let parent = try #require(library.key)
+        #expect(result.holders[group.id]?.contains(parent) == true)
+    }
+
+    @Test func includedAndVerifiedFiltersKeepOnlyMatchesAndTheirAncestors() {
+        let tree = BackupTreeNode(id: "home", name: "Home", coverage: .home, fixedChildren: [
+            .init(id: "parent", name: "Parent", coverage: .partial),
+            .init(id: "skip", name: "Skip", coverage: .excluded, url: URL(filePath: "/fixture/skip"))
+        ])
+        let loaded: [String: [BackupTreeNode]] = ["parent": [
+            .init(id: "note", name: "Note", coverage: .included),
+            .init(id: "checked", name: "Checked", coverage: .partial, inherits: .verified)
+        ]]
+        for (mode, target) in [("Included", "note"), ("Verified", "checked")] {
+            let rows = CoverageRowItem.rows(tree: tree, loaded: loaded, expanded: [], mode: mode, query: "")
+            #expect(rows.map(\.id) == ["home", "parent", target])
+            let collapsed = CoverageRowItem.rows(tree: tree, loaded: loaded, expanded: [], mode: mode,
+                                                 query: "", collapsed: ["parent"])
+            #expect(collapsed.map(\.id) == ["home", "parent"])
+        }
+    }
+
     @Test func collapsedDescendantsKeepTheirAncestorsInFilters() throws {
         let fixture = try Fixture()
         defer { fixture.remove() }
