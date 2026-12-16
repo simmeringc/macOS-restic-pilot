@@ -76,6 +76,7 @@ struct ScheduleView: View {
                     LabeledContent("Brewfile entries", value: mirror.map { "\($0.brewEntries)" } ?? "—")
                 }
             }
+            SecondaryArchiveSection()
             Section("Logs") {
                 Button("Open log folder") { NSWorkspace.shared.open(Paths.logDir) }.buttonStyle(.link)
             }
@@ -162,5 +163,187 @@ private struct JobRow: View {
             }
         }
         .help(label)
+    }
+}
+
+private struct SecondaryArchiveSection: View {
+    @Environment(BackupModel.self) private var model
+    @State private var runner = SecondaryArchiveRunner()
+    @State private var configuring = false
+
+    private var running: Bool { runner.busy || runner.externalRun }
+    private var ready: Bool { !running && runner.mount == .available && runner.initialized }
+
+    @ViewBuilder private var status: some View {
+        if running {
+            Label("Running", systemImage: "arrow.triangle.2.circlepath")
+        } else {
+            switch runner.mount {
+            case .notConfigured:
+                Text(runner.config.repository.isEmpty ? "Not configured" : "Disabled")
+            case .available:
+                if runner.initialized {
+                    Label("Ready", systemImage: "externaldrive.fill")
+                } else {
+                    Label("Initialize in Configure", systemImage: "externaldrive.badge.plus")
+                }
+            case .disconnected:
+                Label("Drive disconnected", systemImage: "externaldrive.badge.xmark")
+            case .invalid(let problem):
+                Label(problem, systemImage: "exclamationmark.triangle").foregroundStyle(.orange)
+            }
+        }
+    }
+
+    var body: some View {
+        Section {
+            LabeledContent { status } label: {
+                Text("Local archive")
+                if !runner.config.repository.isEmpty {
+                    Text(runner.config.repository).font(.caption).foregroundStyle(.secondary)
+                        .lineLimit(1).truncationMode(.middle).help(runner.config.repository)
+                }
+            }
+            if runner.config.enabled {
+                LabeledContent("Last successful backup", value: Format.relative(runner.history.lastSuccess))
+                    .help(Format.clock(runner.history.lastSuccess))
+                if let event = runner.history.latest {
+                    LabeledContent("Last event", value: "\(event.outcome.rawValue)  \(event.detail)")
+                        .font(.caption).help(Format.clock(event.date))
+                }
+            }
+            HStack {
+                Button("Configure…") { configuring = true }.disabled(running)
+                Button("Check Mount") { Task { await runner.checkMount(manual: true) } }
+                    .disabled(running || !runner.config.enabled)
+            }
+            if runner.config.enabled {
+                HStack {
+                    Button("Back Up to Local Archive Now") { Task { await runner.execute(.backup) } }
+                    Button("Dry Run") { Task { await runner.execute(.dryRun) } }
+                }.disabled(!ready)
+                Button("Browse Local Archive") { Task { await runner.browse(in: model) } }
+                    .disabled(!ready || model.restoreJob != nil)
+            }
+            if let issue = runner.problem {
+                Label(issue, systemImage: "exclamationmark.triangle").foregroundStyle(.orange).textSelection(.enabled)
+            } else if let message = runner.message {
+                Text(message).foregroundStyle(.secondary)
+            }
+        } header: {
+            Text("Secondary local archive")
+        } footer: {
+            Text("Create encrypted snapshots on demand. Scheduled backups and cleanup only apply to the primary repository.")
+                .font(.caption).foregroundStyle(.secondary)
+        }
+        .task(id: model.refreshedAt) {
+            if !configuring { await runner.checkMount() }
+        }
+        .sheet(isPresented: $configuring) { SecondaryArchiveEditor(runner: runner) }
+    }
+}
+
+private struct SecondaryArchiveEditor: View {
+    @Environment(\.dismiss) private var dismiss
+    let runner: SecondaryArchiveRunner
+    @State private var draft: SecondaryArchiveConfig
+    @State private var error: String?
+
+    init(runner: SecondaryArchiveRunner) {
+        self.runner = runner
+        _draft = State(initialValue: runner.config)
+    }
+
+    private func picker(_ title: String, _ path: Binding<String>, folder: Bool = true) -> some View {
+        HStack {
+            Text(title).fixedSize()
+            TextField(title, text: path).labelsHidden().textFieldStyle(.roundedBorder)
+                .help(path.wrappedValue)
+            Button("Choose…") {
+                let panel = NSOpenPanel()
+                panel.canChooseDirectories = folder
+                panel.canChooseFiles = !folder
+                panel.canCreateDirectories = folder
+                panel.message = title
+                if panel.runModal() == .OK, let url = panel.url { path.wrappedValue = url.path }
+            }.fixedSize().accessibilityLabel("Choose \(title)")
+        }
+    }
+
+    private func generatePassword() {
+        let panel = NSSavePanel()
+        panel.nameFieldStringValue = "secondary-password"
+        panel.message = "Save a new password file outside the archive. Existing files will be kept."
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        do {
+            try draft.generatePassword(at: url)
+            draft.passwordFile = url.path
+            error = nil
+        } catch { self.error = error.localizedDescription }
+    }
+
+    private func save(initialize: Bool) {
+        error = nil
+        Task {
+            do {
+                try await runner.save(draft)
+                if initialize {
+                    await runner.execute(.initialize)
+                    if let problem = runner.problem {
+                        error = "Settings saved. \(problem)"
+                        return
+                    }
+                }
+                dismiss()
+            } catch { self.error = error.localizedDescription }
+        }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("Secondary local archive").font(.title2.bold())
+            Form {
+                Section {
+                    Toggle("Enable local archive", isOn: $draft.enabled)
+                    picker("Repository folder", $draft.repository)
+                    picker("Mount path (optional)", $draft.mountPath)
+                    TextField("Host name", text: $draft.host)
+                } footer: {
+                    Text("Leave the mount path blank to check the volume or the enclosing folder automatically.")
+                }
+                Section {
+                    picker("Password file", $draft.passwordFile, folder: false)
+                    Button("Generate Password File…") { generatePassword() }
+                    if draft.passwordFile.isEmpty {
+                        TextField("Keychain service", text: $draft.keychainRepoPassword)
+                    }
+                } footer: {
+                    Text("Use an existing password file for recovery. Generate one only for a new archive and keep a separate offline copy. Keychain alone supports backup but cannot open the archive in Restore.")
+                }
+            }.formStyle(.grouped)
+            if let error {
+                Label(error, systemImage: "exclamationmark.triangle").foregroundStyle(.orange).textSelection(.enabled)
+            }
+            HStack {
+                if runner.config.enabled {
+                    Button("Disable") {
+                        draft = runner.config
+                        draft.enabled = false
+                        save(initialize: false)
+                    }
+                }
+                Spacer()
+                Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
+                Button("Save & Initialize Repository") { save(initialize: true) }
+                    .disabled(!draft.enabled || draft.repository.isEmpty ||
+                              (runner.initialized && runner.config.repository == draft.repository))
+                Button("Save") { save(initialize: false) }.keyboardShortcut(.defaultAction)
+                    .disabled(draft.repository.isEmpty)
+            }
+        }
+        .padding(20)
+        .frame(width: 570, height: 550)
+        .disabled(runner.busy)
+        .interactiveDismissDisabled(runner.busy)
     }
 }

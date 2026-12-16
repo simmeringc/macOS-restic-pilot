@@ -9,6 +9,7 @@ test:             ## Unit tests, the installer test and the script tests
 	backup/tests/install-test.sh
 	backup/tests/script-test.sh
 	backup/tests/mirror-test.sh
+	backup/tests/secondary-test.sh
 
 app:              ## Build and install ~/Applications/Restic Pilot.app, then open it
 	scripts/build-app.sh
