@@ -13,52 +13,59 @@ enum Shell {
     /// the command's stdin, which keeps a secret out of its arguments, where `ps` could see it.
     static func run(_ executable: String, _ arguments: [String],
                     environment: [String: String] = [:], input: Data? = nil) async -> Result {
-        await Task.detached {
-            let process = Process()
-            process.executableURL = URL(filePath: executable)
-            process.arguments = arguments
-            if !environment.isEmpty {
-                process.environment = ProcessInfo.processInfo.environment.merging(environment) { $1 }
+        let handle = ProcessHandle(executable: executable, arguments: arguments, environment: environment)
+        let stdin = input == nil ? nil : Pipe()
+        if let stdin { handle.process.standardInput = stdin }
+        else { handle.process.standardInput = FileHandle.nullDevice }
+        return await withTaskCancellationHandler {
+            guard await blocking({ handle.start() }) else {
+                return Result(status: -1, output: "", errorOutput: handle.launchError ?? "cancelled")
             }
-            let stdout = Pipe(), stderr = Pipe()
-            process.standardOutput = stdout
-            process.standardError = stderr
-            let stdin = Pipe()
-            process.standardInput = input == nil ? FileHandle.nullDevice : stdin
-            let exited = ExitSignal(process)
-            do { try process.run() } catch {
-                return Result(status: -1, output: "", errorOutput: error.localizedDescription)
+            // Drain both outputs even while writing stdin. A child may fill a pipe before it reads.
+            async let stdout = blocking { handle.stdout.fileHandleForReading.readDataToEndOfFile() }
+            async let stderr = blocking { handle.stderr.fileHandleForReading.readDataToEndOfFile() }
+            if let input, let writer = stdin?.fileHandleForWriting {
+                await blocking {
+                    // Cancellation can close the child's read end during a write.
+                    _ = fcntl(writer.fileDescriptor, F_SETNOSIGPIPE, 1)
+                    try? writer.write(contentsOf: input)
+                    try? writer.close()
+                }
             }
-            if let input {
-                try? stdin.fileHandleForWriting.write(contentsOf: input)
-                try? stdin.fileHandleForWriting.close()
-            }
-            async let errorData = Task.detached { stderr.fileHandleForReading.readDataToEndOfFile() }.value
-            let outputData = stdout.fileHandleForReading.readDataToEndOfFile()
-            let errors = await errorData
-            exited.wait()
-            return Result(status: process.terminationStatus,
-                          output: String(decoding: outputData, as: UTF8.self),
+            let (output, errors) = await (stdout, stderr)
+            await blocking { handle.exited.wait() }
+            return Result(status: handle.process.terminationStatus,
+                          output: String(decoding: output, as: UTF8.self),
                           errorOutput: String(decoding: errors, as: UTF8.self))
-        }.value
+        } onCancel: {
+            handle.terminate()
+        }
     }
 }
 
 extension Shell {
+    /// Keep blocking pipe reads and process waits off the cooperative executor.
+    private static func blocking<T: Sendable>(_ work: @escaping @Sendable () -> T) async -> T {
+        await withCheckedContinuation { continuation in
+            DispatchQueue.global().async { continuation.resume(returning: work()) }
+        }
+    }
+
     /// Runs a long command and hands each stdout line to `onLine` as it arrives. Cancelling the
     /// calling task terminates the process.
     static func stream(_ executable: String, _ arguments: [String],
+                       environment: [String: String] = [:],
                        onLine: @escaping @Sendable (String) async -> Void) async -> Result {
-        let handle = ProcessHandle(executable: executable, arguments: arguments)
+        let handle = ProcessHandle(executable: executable, arguments: arguments, environment: environment)
         return await withTaskCancellationHandler {
             await Task.detached {
                 guard handle.start() else { return Result(status: -1, output: "", errorOutput: handle.launchError ?? "cancelled") }
-                async let errorData = Task.detached { handle.stderr.fileHandleForReading.readDataToEndOfFile() }.value
+                async let errorData = blocking { handle.stderr.fileHandleForReading.readDataToEndOfFile() }
                 do {
                     for try await line in handle.stdout.fileHandleForReading.bytes.lines { await onLine(line) }
                 } catch {}
                 let errors = await errorData
-                handle.exited.wait()
+                await blocking { handle.exited.wait() }
                 return Result(status: handle.process.terminationStatus, output: "",
                               errorOutput: String(decoding: errors, as: UTF8.self))
             }.value
@@ -76,7 +83,10 @@ extension Shell {
         private var cancelled = false
         private(set) var launchError: String?
 
-        init(executable: String, arguments: [String]) {
+        init(executable: String, arguments: [String], environment: [String: String]) {
+            if !environment.isEmpty {
+                process.environment = ProcessInfo.processInfo.environment.merging(environment) { $1 }
+            }
             process.executableURL = URL(filePath: executable)
             process.arguments = arguments
             process.standardOutput = stdout

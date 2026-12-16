@@ -30,6 +30,58 @@ import Testing
         #expect(TemporaryCopy.spaceProblem(bytes: 10, available: 100) == nil)
     }
 
+    @Test func runCancellationStopsChildAndDrainsBothPipes() async throws {
+        let folder = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        try RestoreJob.reserve(folder)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let ready = folder.appending(path: "ready")
+        let task = Task {
+            await Shell.run("/bin/sh", ["-c", #"""
+            read line
+            echo "$line"
+            echo warning >&2
+            echo $$ > "$READY"
+            exec /bin/sleep 10
+            """#], environment: ["READY": ready.path], input: Data("hello\n".utf8))
+        }
+        defer { task.cancel() }
+        let deadline = ContinuousClock.now + .seconds(5)
+        while !FileManager.default.fileExists(atPath: ready.path) && ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        let pid = try #require(Int32(String(contentsOf: ready, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines)))
+        #expect(kill(pid, 0) == 0)
+        let start = ContinuousClock.now
+        task.cancel()
+        let result = await task.value
+        #expect(ContinuousClock.now - start < .seconds(2))
+        #expect(kill(pid, 0) == -1 && errno == ESRCH)
+        #expect(result.status != 0)
+        #expect(result.output == "hello\n")
+        #expect(result.errorOutput == "warning\n")
+    }
+
+    @Test func cancelledRunNeverLaunches() async throws {
+        let folder = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        try RestoreJob.reserve(folder)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let marker = folder.appending(path: "unexpected")
+        let task = Task {
+            withUnsafeCurrentTask { $0?.cancel() }
+            return await Shell.run("/usr/bin/touch", [marker.path])
+        }
+        #expect(await task.value.status == -1)
+        #expect(!FileManager.default.fileExists(atPath: marker.path))
+    }
+
+    @Test func runDrainsOutputWhileWritingLargeInput() async {
+        let data = Data(repeating: 65, count: 256_000)
+        let result = await Shell.run("/bin/sh", ["-c", "head -c 256000 /dev/zero >&2; cat"], input: data)
+        #expect(result.status == 0)
+        #expect(result.output.utf8.count == data.count)
+        #expect(result.errorOutput.utf8.count == 256_000)
+    }
+
     @Test func stopTerminatesTheRunningReader() async {
         let ready = AsyncStream.makeStream(of: String.self)
         let reader = Task {
