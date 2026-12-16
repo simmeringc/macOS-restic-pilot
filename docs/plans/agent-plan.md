@@ -7,7 +7,7 @@ Use **Gemini 4 Neon** (`xhigh`) as Master orchestrator, architect, integrator, a
 | Role | Owner | Scope & handoff |
 | --- | --- | --- |
 | **Master / Lead** | Gemini 4 Neon (`xhigh`) | Gate 0 alignment, seam sizing, frozen contracts, [plan index](README.md) (Master-only), worktree dispatch, review triage, localized fixes, serial merges, verification, Git publishing, and automatic baton relays. |
-| **Implementation slices** | GPT-6.3 Astra (`high`, isolated worktree) | Strictly disjoint vertical slices (`1A`–`5C`) per [audit-upgrades-plan.md](audit-upgrades-plan.md), verified with isolated `make test` / targeted tests and zero live B2 or Keychain touches. |
+| **Implementation slices** | GPT-6.3 Astra (`high`, isolated worktree) | Strictly disjoint vertical slices per the active plan in [README.md](README.md) (e.g., `1A`–`5C` in archived [2026-12-16-audit-upgrades-plan.md](archive/2026-12-16-audit-upgrades-plan.md)), verified with isolated `make test` / targeted tests and zero live B2 or Keychain touches. |
 | **Fresh-context reviewer** | Gemini 4 Neon (`high`, fresh `delegate_task`) | Independent read-only review of `<base-sha>..<slice-head-sha>` checking correctness, safety boundaries, contracts, claimed test verification, and secrets/privacy scan across every commit in range. |
 
 ## Execution loop

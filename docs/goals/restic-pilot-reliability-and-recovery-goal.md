@@ -2,11 +2,11 @@
 
 ## Outcome
 
-Upgrade Restic Pilot from its `d03e0ce` baseline into a fast, zero-churn, trustworthy macOS personal backup and recovery application that cleanly replaces Dropbox and Google Drive — implementing all engineering, performance (DSC), UI/UX, and recovery recommendations in [audit-upgrades-plan.md](../plans/audit-upgrades-plan.md), rolling out the verified build locally on this Mac, confirming live backups remain healthy, and delivering a plain-English summary of all changes.
+Upgrade Restic Pilot from its `d03e0ce` baseline into a fast, zero-churn, trustworthy macOS personal backup and recovery application that cleanly replaces Dropbox and Google Drive — implementing all engineering, performance (DSC), UI/UX, and recovery recommendations in [2026-12-16-audit-upgrades-plan.md](../plans/archive/2026-12-16-audit-upgrades-plan.md), rolling out the verified build locally on this Mac, confirming live backups remain healthy, and delivering a plain-English summary of all changes.
 
 ## Scope
 
-Follow [audit-upgrades-plan.md](../plans/audit-upgrades-plan.md) through six sequential autopilot seams (`M1` → `M2` → `M3` → `M4` → `M5` → `M6`):
+Follow [2026-12-16-audit-upgrades-plan.md](../plans/archive/2026-12-16-audit-upgrades-plan.md) through six sequential autopilot seams (`M1` → `M2` → `M3` → `M4` → `M5` → `M6`):
 
 - **`M1` — Performance core & shell safety:** Eliminate background `restic stats` loops (`IDL`), remove hourly config-mirror `ctime` churn and redundant Homebrew API exports (`TTF`), and patch high-priority shell/config/classifier safety defects.
 - **`M2` — Decoupled pruning, onboarding/Keychain safety & watchdog/restore reliability:** Decouple daily `forget` from configurable weekly `prune` (`AMP`), add protected read-only replacement-Mac recovery onboarding and transactional destination-scoped Keychain updates, and harden watchdog, notifications, and origin-pinned restore validation.

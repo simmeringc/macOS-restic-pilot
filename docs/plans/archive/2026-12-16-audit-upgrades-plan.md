@@ -1,6 +1,8 @@
 # Audit upgrades plan (`M1`–`M6`)
 
-Linked goal: [restic-pilot-reliability-and-recovery-goal.md](../goals/restic-pilot-reliability-and-recovery-goal.md) · Living tracker: [README.md](README.md) · Contracts: [architecture.md](../engineering/architecture.md) · UI/UX rules: [interface.md](../design/interface.md)
+> **Archived (Completed 2026-12-16):** All seams `M1`–`M6` shipped, passed independent reviews and `428` automated checks, rolled out locally (`b0a63fa`), and passed live read-only backup health verification. For current status and living docs, see [docs/plans/README.md](../README.md), [README.md](../../../README.md), [architecture.md](../../engineering/architecture.md), and [interface.md](../../design/interface.md).
+
+Linked goal: [restic-pilot-reliability-and-recovery-goal.md](../../goals/restic-pilot-reliability-and-recovery-goal.md) · Living tracker: [README.md](../README.md) · Contracts: [architecture.md](../../engineering/architecture.md) · UI/UX rules: [interface.md](../../design/interface.md)
 
 This plan turns every engineering, DSC performance, UI/UX, and recovery recommendation from the December 15, 2026 baseline audit (`d03e0ce`) into six autopilot-ready seams with frozen contracts, disjoint file ownership, and binary exit gates.
 
@@ -33,7 +35,7 @@ All 3 slices have strictly disjoint file ownership and may run in parallel workt
 - **Out of bounds:** `backup/`, `docs/plans/README.md`, `Config.swift`, `RunRecord.swift`.
 - **Frozen requirements:**
   1. Remove automatic `Restic.stats()` (`restic stats --mode raw-data`) from `BackupModel.loadRepository()` and the 10-minute refresh loop. `loadRepository()` refreshes only `Restic.snapshots()` (plus updating `repositoryAttemptAt` cleanly at completion/throttled window so slow calls never spin-loop).
-  2. Add `Paths.statsCache` (`logDir/stats-cache.json`) and a `CachedRepoStats` loader in `Restic.swift` / `BackupModel.swift` matching the JSON schema in [architecture.md](../engineering/architecture.md#scoped-logs-and-state-librarylogsrestic-datascope). On empty repositories where `restic stats` omits zero fields, `RepoStats` must decode missing numeric fields as `0` instead of throwing (`R8`).
+  2. Add `Paths.statsCache` (`logDir/stats-cache.json`) and a `CachedRepoStats` loader in `Restic.swift` / `BackupModel.swift` matching the JSON schema in [architecture.md](../../engineering/architecture.md#scoped-logs-and-state-librarylogsrestic-datascope). On empty repositories where `restic stats` omits zero fields, `RepoStats` must decode missing numeric fields as `0` instead of throwing (`R8`).
   3. On refresh (and scope change), populate `model.stats` + `model.statsMeasuredAt` immediately from `stats-cache.json` if valid, else fall back to the latest `status.log` `repository size` record (displaying stored size immediately without blocking).
   4. Add an explicit, coalesced, cancellable on-demand `refreshStats()` action on `BackupModel` exposed as **Recalculate storage** in `StorageView` (with progress indicator, last-measured timestamp, and persisted write back to `stats-cache.json`). Keep `B2Caps`, `StorageSummary`, and download/restore estimates working seamlessly with cached stats.
   5. Introduce an injectable runner/clock seam on `BackupModel` (or repository refresher helper) so unit tests prove **zero** idle `restic stats` invocations across repeated refresh ticks, independent inventory refresh on stats failure, empty-repo decoding, and scope-change invalidation during a slow refresh.
@@ -244,7 +246,7 @@ All 3 slices have strictly disjoint file ownership and may run in parallel workt
   - `Tests/BackupMonitorTests/CoverageTests.swift`
   - `Tests/BackupMonitorTests/ExclusionListTests.swift`
 - **Frozen requirements:**
-  1. Implement the four explicit plain-language states from [interface.md](../design/interface.md#coverage-and-exclusions) (*Verified in snapshot*, *Included by settings*, *Changes pending*, *Excluded or unverified*), removing false green claims on newly created unverified local files.
+  1. Implement the four explicit plain-language states from [interface.md](../../design/interface.md#coverage-and-exclusions) (*Verified in snapshot*, *Included by settings*, *Changes pending*, *Excluded or unverified*), removing false green claims on newly created unverified local files.
   2. Fix nested configured root matching (e.g., `Projects/Important`) so ancestor folders stay navigable and nested descendants report inclusion accurately.
   3. Surface unreadable/permission-denied directories explicitly instead of silently returning `[]` (`BackupTree` & `ExclusionList`).
   4. Preserve ancestor rows in Excluded/Pending filters; add previous/next match navigation and reveal/scroll when selecting an exclusion rule; add an **Important exclusions** callout highlighting broad sandbox exclusions (e.g., `~/Library/Containers`) with safe inspect-first guidance.
@@ -320,11 +322,11 @@ Executed by the final Master after `M1`–`M5` are merged and verified on `main`
 
 ### Slice `6A` — Qualification, documentation alignment, local rollout & live health check
 
-1. Update [README.md](../../README.md), [architecture.md](../engineering/architecture.md), and [interface.md](../design/interface.md) to reflect all shipped `M1`–`M5` behavior (including `PRUNE_INTERVAL_DAYS`, lock-staleness documentation nuance, recovery-only onboarding, secondary archive, Finder history, and DR drills); verify zero broken Markdown links, zero trailing whitespace, and clean privacy/secrets scan across the entire commit chain.
+1. Update [README.md](../../../README.md), [architecture.md](../../engineering/architecture.md), and [interface.md](../../design/interface.md) to reflect all shipped `M1`–`M5` behavior (including `PRUNE_INTERVAL_DAYS`, lock-staleness documentation nuance, recovery-only onboarding, secondary archive, Finder history, and DR drills); verify zero broken Markdown links, zero trailing whitespace, and clean privacy/secrets scan across the entire commit chain.
 2. Run full `make test` and `swift build -c release --product BackupMonitor` on `main`.
 3. Roll out locally (explicitly authorized by the owner on 2026-12-15):
    - Run `make install` (verify scripts updated atomically, plists valid, both LaunchAgents loaded).
    - Run `scripts/build-app.sh` (verify signed with `Backup Monitor Local Signing`, `Restic Pilot.app` relaunched, and bundled `install.sh status` reports `Installed and current` at `HEAD`).
 4. Verify live backups read-only:
    - Run `restic-data-status` and `restic-data list locks --no-lock` (never mutate live B2 or run `forget`/`prune`/`unlock --remove-all`) to confirm backups remain healthy and zero stale locks exist.
-5. Update [docs/plans/README.md](README.md) with final evidence, commit and push to `origin/main`, and present a clear, plain-English, non-jargon summary of all UI/UX and engineering changes for the owner.
+5. Update [docs/plans/README.md](../README.md) with final evidence, commit and push to `origin/main`, and present a clear, plain-English, non-jargon summary of all UI/UX and engineering changes for the owner.
