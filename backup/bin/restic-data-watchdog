@@ -2,14 +2,41 @@
 # Hourly check, run by launchd (com.simmeringc.restic-data-watchdog), separate from the backup
 # job so a backup job that stops running still gets noticed. Alerts when the last successful
 # backup is more than WATCHDOG_HOURS old.
-source "${0:A:h}/restic-data-config" || exit 1
+BIN_DIR="${0:A:h}"
+FALLBACK_LOGDIR="$HOME/Library/Logs/restic-data"
+broken="$FALLBACK_LOGDIR/watchdog-config-broken-alert"
+if ! source "$BIN_DIR/restic-data-config"; then
+  mkdir -p "$FALLBACK_LOGDIR"
+  today=$(date +%Y-%m-%d)
+  if [[ $(cat "$broken" 2>/dev/null) != "$today" ]]; then
+    print -r -- "$(date '+%Y-%m-%d %H:%M') WARN backup settings could not be loaded" >> "$FALLBACK_LOGDIR/status.log"
+    "$BIN_DIR/restic-data-notify" "Backup settings broken" "Settings could not be loaded. Check Schedule to repair." "schedule"
+    print -r -- "$today" > "$broken"
+  fi
+  exit 1
+fi
+rm -f "$broken"
 
 now=$(date +%s)
 last=$(cat "$LOGDIR/last-success" 2>/dev/null)
 [[ $last == <-> ]] || last=0
-(( last > now )) && last=$now   # a clock that was wrong when the backup wrote it
-if (( last > 0 )); then
-  rm -f "$LOGDIR/watchdog-first-seen"
+anomaly="$LOGDIR/watchdog-clock-anomaly"
+(( last <= now )) && rm -f "$anomaly"
+(( last > 0 )) && rm -f "$LOGDIR/watchdog-first-seen"
+if (( last > now )); then
+  # Give each future timestamp one grace period, shared across hourly invocations.
+  mkdir -p "$LOGDIR"
+  marker=$(cat "$anomaly" 2>/dev/null)
+  since=${marker#*:}
+  if [[ $marker != "${last}:"<-> || ${#since} -gt ${#now} ]] || (( since > now || since < now - 366 * 86400 )); then
+    since=$now
+    # An unreadable marker would stay unreadable even after overwriting its contents.
+    [[ -f $anomaly && ! -r $anomaly ]] && rm -f "$anomaly"
+    print -r -- "${last}:$now" > "$anomaly"
+    print -r -- "$(date '+%Y-%m-%d %H:%M') WARN last-success timestamp is in the future (clock anomaly); monitoring grace period started" >> "$LOGDIR/status.log"
+  fi
+  age=$(( (now - since) / 3600 ))
+elif (( last > 0 )); then
   age=$(( (now - last) / 3600 ))
 else
   # No backup has ever succeeded (a fresh install, or the first backup has not finished). Count
@@ -33,7 +60,11 @@ if pgrep -f "$RESTIC_BUSY" >/dev/null; then
   (( started == 0 || $(date +%s) - started < 43200 )) && busy=1
 fi
 if (( age >= WATCHDOG_HOURS && busy == 0 )); then
-  when=$( (( last > 0 )) && date -r "$last" '+%a %m-%d %H:%M' || print never)
+  if (( last > now )); then
+    when="future timestamp (clock anomaly)"
+  else
+    when=$( (( last > 0 )) && date -r "$last" '+%a %m-%d %H:%M' || print never)
+  fi
   print -r -- "$(date '+%Y-%m-%d %H:%M') WARN no successful backup for ${age}h (last: $when)" >> "$LOGDIR/status.log"
-  "$BIN_DIR/restic-data-notify" "No backup in ${age} hours" "Last good backup: $when."
+  "$BIN_DIR/restic-data-notify" "No backup in ${age} hours" "Last good backup: $when." "activity"
 fi

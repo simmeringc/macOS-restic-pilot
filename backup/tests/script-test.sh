@@ -13,18 +13,18 @@ fail() { print -r -- "FAIL  $*"; exit 1; }
 export HOME=$T/home BACKUP_MONITOR_CONFIG_DIR=$T/home/.config/backup-monitor TMPDIR=$T
 mkdir -p "$HOME/.local/bin" "$BACKUP_MONITOR_CONFIG_DIR" "$HOME/Library/Logs/restic-data"
 export PATH="$HOME/.local/bin:$PATH"
-# The test watchdog always sees an idle system. Never query live processes.
+# Control the busy check without querying live processes.
 print -r -- '#!/bin/zsh
-exit 1' > "$HOME/.local/bin/pgrep"
+[[ $MOCK_BUSY == yes ]]' > "$HOME/.local/bin/pgrep"
 for f in restic-data-config restic-data-watchdog; do cp "$SRC/bin/$f" "$HOME/.local/bin/$f"; done
 # A nonexistent executable also protects the fixture from using a real installation.
 print -r -- 'RESTIC_REPOSITORY="/nonexistent/repo"
 RESTIC_HOST="test"
 RESTIC_BIN="/nonexistent/restic"
 WATCHDOG_HOURS=3' > "$BACKUP_MONITOR_CONFIG_DIR/config"
-CALLS=$T/notify-calls
+export CALLS=$T/notify-calls
 print -r -- '#!/bin/zsh
-print -r -- "$1|$2" >> '"$CALLS" > "$HOME/.local/bin/restic-data-notify"
+print -r -- "$1|$2${3:+|$3}" >> "$CALLS"' > "$HOME/.local/bin/restic-data-notify"
 chmod +x "$HOME/.local/bin/"*
 source "$HOME/.local/bin/restic-data-config"
 LOG=$LOGDIR
@@ -35,8 +35,24 @@ ok "config shows the default and daily compaction schedules"
 watch() { : > "$CALLS"; "$HOME/.local/bin/restic-data-watchdog"; }
 now=$(date +%s)
 
+fallback="$HOME/Library/Logs/restic-data"
+broken="$fallback/watchdog-config-broken-alert"
+mv "$BM_CONFIG" "$T/valid-config"
+watch 2>/dev/null && fail "missing settings accepted" || rc=$?
+[[ $rc == 1 && $(<$broken) == $(date +%Y-%m-%d) ]] || fail "missing daily settings marker"
+[[ $(<$CALLS) == "Backup settings broken|Settings could not be loaded. Check Schedule to repair.|schedule" ]] || fail "wrong settings alert"
+watch 2>/dev/null && fail "missing settings accepted again" || rc=$?
+[[ $rc == 1 && ! -s $CALLS && $(grep -c 'WARN backup settings could not be loaded' "$fallback/status.log") == 1 ]] || fail "settings alert repeated"
+print 2000-01-01 > "$broken"
+print -r -- 'RESTIC_HOST="unfinished' > "$BM_CONFIG"
+watch 2>/dev/null && fail "invalid settings accepted" || rc=$?
+[[ $rc == 1 && $(<$CALLS) == "Backup settings broken|"*"|schedule" ]] || fail "syntax error did not alert the next day"
+mv "$T/valid-config" "$BM_CONFIG"
+
 # Fresh install: no backup has ever succeeded. It must stay quiet and start counting.
 watch
+[[ ! -e $broken ]] || fail "settings alert marker survived recovery"
+ok "missing or broken settings alert once per day until repaired"
 [[ ! -s $CALLS ]] || fail "alerted on a fresh install: $(<$CALLS)"
 [[ -s $LOG/watchdog-first-seen ]] || fail "the watchdog did not record when it first looked"
 ok "no alert before the first backup, and the watchdog starts counting"
@@ -44,7 +60,7 @@ ok "no alert before the first backup, and the watchdog starts counting"
 # Still no backup after the limit: now it alerts, with a sensible age.
 print $(( now - 5 * 3600 )) > "$LOG/watchdog-first-seen"
 watch
-[[ $(<$CALLS) == "No backup in 5 hours|Last good backup: never." ]] || fail "wrong alert for a first backup that never came: $(<$CALLS)"
+[[ $(<$CALLS) == "No backup in 5 hours|Last good backup: never.|activity" ]] || fail "wrong alert for a first backup that never came: $(<$CALLS)"
 ok "alerts after WATCHDOG_HOURS without a first backup, counted from the first look"
 
 # An old last success alerts; a recent one does not.
@@ -67,27 +83,83 @@ done
 print -r -- 12x > "$LOG/last-success"; rm -f "$LOG/watchdog-first-seen"
 watch || fail "the watchdog failed on a damaged last-success"
 [[ ! -s $CALLS ]] || fail "alerted on a damaged last-success: $(<$CALLS)"
-# A last-success from the future (a clock that was wrong) counts as now: fresh, so quiet.
-print $(( now + 30 * 86400 )) > "$LOG/last-success"
-watch || fail "the watchdog failed on a last-success from the future"
-[[ ! -s $CALLS ]] || fail "alerted on a last-success from the future: $(<$CALLS)"
 # After a successful backup the first-seen file is dropped, so a later loss of last-success starts fresh.
 print $now > "$LOG/watchdog-first-seen"; print $now > "$LOG/last-success"
 watch
 [[ ! -e $LOG/watchdog-first-seen ]] || fail "first-seen survived a successful backup"
 ok "a damaged first-seen or last-success file never causes a false alert, and first-seen is dropped after a success"
 
+future=$(( now + 86400 ))
+anomaly="$LOG/watchdog-clock-anomaly"
+print "$future" > "$LOG/last-success"
+watch
+[[ ! -s $CALLS && $(<$anomaly) == "${future}:"<-> ]] || fail "future success did not start a grace period"
+print "${future}:$(( now - 3600 ))" > "$anomaly"
+watch
+[[ ! -s $CALLS && $(<$anomaly) == "${future}:$(( now - 3600 ))" ]] || fail "grace period restarted"
+print "${future}:$(( now - 3 * 3600 ))" > "$anomaly"
+MOCK_BUSY=yes watch
+[[ ! -s $CALLS ]] || fail "clock anomaly alerted while restic was busy"
+watch
+[[ $(<$CALLS) == "No backup in 3 hours|"*"clock anomaly"*"|activity" ]] || fail "clock anomaly suppressed the missed backup"
+[[ $(grep -c 'WARN last-success timestamp is in the future' "$LOG/status.log") == 1 ]] || fail "expected one clock warning"
+ok "a future success starts one grace period and still alerts at the watchdog limit"
+
+for bad in malformed "${future}:bad" "1:$(( now - 20000 ))" "${future}:$future" "${future}:$(( now - 367 * 86400 ))"; do
+  print -r -- "$bad" > "$anomaly"
+  watch
+  [[ ! -s $CALLS && $(<$anomaly) == "${future}:"<-> && $(<$anomaly) != "$bad" ]] || fail "bad clock marker retained: $bad"
+done
+chmod 000 "$anomaly"
+watch
+[[ -r $anomaly && $(<$anomaly) == "${future}:"<-> ]] || fail "unreadable clock marker not replaced"
+print "$now" > "$LOG/last-success"
+watch
+[[ ! -s $CALLS && ! -e $anomaly ]] || fail "clock anomaly survived a valid success"
+ok "damaged or stale clock markers reset, and a valid success clears the anomaly"
+
+# Exercise both handoff paths without opening an app or posting any notifications.
+export BACKUP_MONITOR_OPEN="$T/mock-open" BACKUP_MONITOR_OSASCRIPT="$T/mock-osascript"
+cat > "$BACKUP_MONITOR_OPEN" <<'MOCK'
+#!/bin/zsh
+[[ $1 == -g && $# == 2 ]] || exit 9
+print -r -- "$2" > "$HOME/url"
+exit ${OPEN_RESULT:-0}
+MOCK
+cat > "$BACKUP_MONITOR_OSASCRIPT" <<'MOCK'
+#!/bin/zsh
+[[ $1 == - && $# == 3 ]] || exit 9
+print -r -- "$2|$3" > "$HOME/fallback"
+cat > "$HOME/applescript"
+exit ${SCRIPT_RESULT:-0}
+MOCK
+chmod +x "$BACKUP_MONITOR_OPEN" "$BACKUP_MONITOR_OSASCRIPT"
+notify="$SRC/bin/restic-data-notify"
+"$notify" "Backup failed" "a & b?" coverage
+[[ $(<$HOME/url) == 'backup-monitor://notify?subtitle=Backup%20failed&message=a%20%26%20b%3F&section=coverage' ]] || fail "wrong notification URL"
+grep -Fq 'ALERT Backup failed: a & b?' "$LOG/status.log" || fail "missing alert record"
+for title in "Backup check failed" "Restore test failed" "Restore test incomplete"; do
+  "$notify" "$title" message
+  [[ $(<$HOME/url) == *'&section=security' ]] || fail "wrong route for $title"
+done
+"$notify" "Backup settings broken" message
+[[ $(<$HOME/url) == *'&section=schedule' ]] || fail "wrong settings route"
+"$notify" "Backup failed" message
+[[ $(<$HOME/url) == *'&section=activity' ]] || fail "wrong backup route"
+"$notify" "Backup check failed" message 'schedule&section=restore'
+[[ $(<$HOME/url) == *'&section=activity' && ! -e $HOME/fallback ]] || fail "invalid section accepted or unnecessary fallback"
+ok "notifications encode text and route explicit, inferred and invalid sections"
+
 # The notify fallback passes text as AppleScript arguments, so quotes and backslashes are just text.
 ! grep -q 'osascript -e' "$SRC/bin/restic-data-notify" || fail "notify still builds AppleScript from the message"
 payload='\" & (2+2) -- "quoted" \\'
-out=$(/usr/bin/osascript - "$payload" x <<'APPLESCRIPT'
-on run argv
-  return item 1 of argv
-end run
-APPLESCRIPT
-)
-[[ $out == $payload ]] || fail "AppleScript arguments were not passed through as plain text: $out"
+OPEN_RESULT=1 "$notify" "Backup failed" "$payload"
+[[ $(<$HOME/fallback) == "Backup failed|$payload" && $(<$HOME/applescript) == *'display notification (item 2 of argv)'* ]] || fail "wrong AppleScript fallback"
+if grep -q 'notification delivery failed' "$LOG/status.log"; then fail "successful fallback flagged as failed"; fi
 ok "notify passes the alert text as arguments, never as script source"
+OPEN_RESULT=1 SCRIPT_RESULT=1 "$notify" "Cleanup failed" message && fail "double failure reported success" || rc=$?
+[[ $rc == 1 ]] && grep -Fq 'WARN notification delivery failed for "Cleanup failed"' "$LOG/status.log" || fail "missing delivery failure"
+ok "both notification paths failing records a warning and returns failure"
 
 # Exercise the real wrapper against a stand-in executable. Keep the whole fixture
 # beneath the temporary home, and bypass caffeinate so tests never affect sleep.

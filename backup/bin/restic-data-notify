@@ -1,21 +1,39 @@
 #!/bin/zsh
-# restic-data-notify <subtitle> <message>
+# restic-data-notify <subtitle> <message> [section]
 # Posts a backup alert through Restic Pilot, which shows it as its own notification and opens
 # its window when clicked. Falls back to a plain AppleScript notification if the app is missing.
 source "${0:A:h}/restic-data-config" 2>/dev/null || LOGDIR="$HOME/Library/Logs/restic-data"
 uri() { /usr/bin/jq -rn --arg v "$1" '$v | @uri'; }
+OPEN_BIN=${BACKUP_MONITOR_OPEN:-/usr/bin/open}
+OSASCRIPT_BIN=${BACKUP_MONITOR_OSASCRIPT:-/usr/bin/osascript}
+section=$3
+if (( $# < 3 )); then
+  case $1 in
+    "Backup check failed"|"Restore test failed"|"Restore test incomplete") section=security ;;
+    "Backup settings broken") section=schedule ;;
+    *) section=activity ;;
+  esac
+fi
+case $section in
+  activity|security|schedule|overview|snapshots|restore|storage|coverage) ;;
+  *) section=activity ;;
+esac
 
-# Record every alert in status.log so Restic Pilot's Activity shows what was sent and when.
+# Record the alert even if neither delivery method works.
 mkdir -p "$LOGDIR"
 print -r -- "$(date '+%Y-%m-%d %H:%M') ALERT $1: $2" >> "$LOGDIR/status.log"
 
 # open fails when no app has registered the backup-monitor:// scheme.
-if ! /usr/bin/open -g "backup-monitor://notify?subtitle=$(uri "$1")&message=$(uri "$2")" 2>/dev/null; then
-  # The text goes in as arguments, never into the script source, so quotes and backslashes in an
-  # error message or file name cannot run AppleScript.
-  /usr/bin/osascript - "$1" "$2" >/dev/null 2>&1 <<'APPLESCRIPT'
+if "$OPEN_BIN" -g "backup-monitor://notify?subtitle=$(uri "$1")&message=$(uri "$2")&section=$section" 2>/dev/null; then
+  exit 0
+fi
+# Pass text as arguments so quotes and backslashes in a message cannot run AppleScript.
+if ! "$OSASCRIPT_BIN" - "$1" "$2" >/dev/null 2>&1 <<'APPLESCRIPT'
 on run argv
   display notification (item 2 of argv) with title "Restic Pilot" subtitle (item 1 of argv)
 end run
 APPLESCRIPT
+then
+  print -r -- "$(date '+%Y-%m-%d %H:%M') WARN notification delivery failed for \"$1\"" >> "$LOGDIR/status.log"
+  exit 1
 fi

@@ -8,12 +8,61 @@ extension Notification.Name {
     static let openMainWindow = Notification.Name("BackupMonitor.openMainWindow")
 }
 
+/// Keep older two-field alert URLs working when the app is updated before the scripts.
+struct NotificationPayload {
+    let subtitle: String
+    let message: String
+    let section: SidebarItem
+
+    private static func section(for slug: String?) -> SidebarItem? {
+        guard let slug else { return nil }
+        return SidebarItem.allCases.first { $0.slug == slug.lowercased() }
+    }
+
+    static func parse(_ url: URL) -> Self? {
+        guard url.scheme == "backup-monitor", url.host() == "notify",
+              let components = URLComponents(url: url, resolvingAgainstBaseURL: false) else { return nil }
+        let items = components.queryItems ?? []
+        func value(_ name: String) -> String? { items.first { $0.name == name }?.value }
+        let subtitle = value("subtitle") ?? ""
+        let target = resolveSection(slug: value("section"), kind: value("kind"), subtitle: subtitle)
+        return Self(subtitle: subtitle, message: value("message") ?? "", section: target)
+    }
+
+    private static func resolveSection(slug: String?, kind: String?, subtitle: String) -> SidebarItem {
+        if let target = section(for: slug) { return target }
+        switch kind?.lowercased() {
+        case "check", "restore-test", "security": return .security
+        case "settings", "schedule", "config": return .schedule
+        case "backup", "cleanup", "watchdog", "activity": return .activity
+        case nil where slug == nil: break
+        default: return .activity
+        }
+        switch subtitle {
+        case "Backup check failed", "Restore test failed", "Restore test incomplete": return .security
+        case "Backup settings broken": return .schedule
+        default: return .activity
+        }
+    }
+
+    func makeContent(quiet: Bool) -> UNMutableNotificationContent {
+        let content = UNMutableNotificationContent()
+        content.title = subtitle.isEmpty ? "Restic Pilot" : subtitle
+        content.body = message
+        content.userInfo = ["section": section.slug]
+        if !quiet { content.sound = .default }
+        return content
+    }
+
+    static func route(userInfo: [AnyHashable: Any]) -> SidebarItem {
+        section(for: userInfo["section"] as? String) ?? .activity
+    }
+}
+
 /// Receives alerts from the backup scripts and shows them as macOS notifications.
-/// The scripts call `restic-data-notify`, which opens
-///   backup-monitor://notify?subtitle=<title>&message=<body>
-/// Clicking a notification opens the Restic Pilot window.
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDelegate {
+    nonisolated private static let log = Logger(subsystem: "com.simmeringc.backup-monitor", category: "notifications")
     private var model: BackupModel?
     private var menuBar: MenuBarController?
     private var didFinishLaunching = false
@@ -35,11 +84,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
         center.delegate = self
         center.requestAuthorization(options: [.alert, .sound]) { granted, error in
             // Security checks the setting live; this leaves a trace in Console for the first ask.
-            let log = Logger(subsystem: "com.simmeringc.backup-monitor", category: "notifications")
             if let error {
-                log.error("Notification permission request failed: \(error.localizedDescription, privacy: .public)")
+                Self.log.error("Notification permission request failed: \(error.localizedDescription, privacy: .public)")
             } else if !granted {
-                log.notice("Notifications are not allowed; backup alerts will not show")
+                Self.log.notice("Notifications are not allowed; backup alerts will not show")
             }
         }
         enableOpenAtLoginOnFirstRun()
@@ -71,20 +119,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
     }
 
     func application(_ application: NSApplication, open urls: [URL]) {
-        for url in urls where url.scheme == "backup-monitor" && url.host() == "notify" {
-            let items = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems ?? []
-            let value = { (name: String) in items.first { $0.name == name }?.value ?? "" }
-            Self.post(title: value("subtitle"), body: value("message"))
-        }
+        for payload in urls.compactMap(NotificationPayload.parse) { Self.post(payload) }
     }
 
-    static func post(title: String, body: String) {
-        let content = UNMutableNotificationContent()
-        content.title = title.isEmpty ? "Restic Pilot" : title
-        content.body = body
-        if !UserDefaults.standard.bool(forKey: "quietAlerts") { content.sound = .default }
+    private static func post(_ payload: NotificationPayload) {
+        let content = payload.makeContent(quiet: UserDefaults.standard.bool(forKey: "quietAlerts"))
         let request = UNNotificationRequest(identifier: UUID().uuidString, content: content, trigger: nil)
-        UNUserNotificationCenter.current().add(request)
+        UNUserNotificationCenter.current().add(request) { error in
+            if let error { Self.log.error("Notification delivery failed: \(error.localizedDescription)") }
+        }
     }
 
     // Show alerts even while the Restic Pilot window is in front.
@@ -95,6 +138,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
 
     nonisolated func userNotificationCenter(_ center: UNUserNotificationCenter,
                                             didReceive response: UNNotificationResponse) async {
-        await MainActor.run { NotificationCenter.default.post(name: .openMainWindow, object: nil) }
+        let section = NotificationPayload.route(userInfo: response.notification.request.content.userInfo)
+        await openSection(section)
+    }
+
+    func openSection(_ section: SidebarItem) {
+        if section == .activity { model?.activityDay = nil }
+        model?.requestedSection = section
+        NotificationCenter.default.post(name: .openMainWindow, object: nil)
     }
 }
