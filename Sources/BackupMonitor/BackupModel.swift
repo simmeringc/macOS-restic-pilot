@@ -35,7 +35,7 @@ final class BackupModel {
     }
     /// The window shows setup instead of the sections: on a Mac with no settings yet, or when
     /// setup is run again from Schedule.
-    var setupActive = !Paths.config.found
+    var setupActive: Bool
     /// The restore shown in the Restore sheet. Kept here so it survives leaving the section.
     var restoreJob: RestoreJob?
 
@@ -46,15 +46,25 @@ final class BackupModel {
     var archive: LocalArchive?
     var browsing: [Snapshot] { archive == nil ? inventory : extraSnapshots }
     func usePrimary() { archive = nil; extraSnapshots = []; hostOverride = nil }
-    var host: String { hostOverride ?? Paths.config.host }
+    var host: String { hostOverride ?? config.host }
     var snapshots: [Snapshot] { browsing.filter { $0.hostname == host } }
-    var localSnapshot: Snapshot? { inventory.first { $0.hostname == Paths.config.host } }
+    var localSnapshot: Snapshot? { inventory.first { $0.hostname == config.host } }
     var startError: String?
-    private var scope = Paths.config.scope
+    private let dependencies: Dependencies
+    private var config: BackupConfig
+    private var paths: Paths.Scoped
     private var generation = 0
+    enum StatsSource: Equatable { case cache(String), statusLog }
     private(set) var stats: RepoStats?
+    private(set) var statsMeasuredAt: Date?
+    private(set) var statsSource: StatsSource?
+    private(set) var statsError: String?
+    private(set) var refreshingStats = false
+    private var statsTask: Task<Void, Never>?
+    private var statsRequest = 0
     private(set) var repoError: String?
-    private(set) var loadingRepository = false
+    private var repositoryTask: Task<Void, Never>?
+    var loadingRepository: Bool { repositoryTask != nil }
     private(set) var repositoryLoadedAt: Date?
     private var repositoryAttemptAt: Date?
 
@@ -68,8 +78,26 @@ final class BackupModel {
     /// even for runs that write no progress file).
     private(set) var runStartedAt: Date?
 
-    init() {
-        Task { await self.refreshLoop() }
+    @MainActor struct Dependencies {
+        var home = Paths.home
+        var loadConfig: () -> BackupConfig = {
+            ConfigStore.shared.reload()
+            return Paths.config
+        }
+        var now: () -> Date = { .now }
+        var job: @MainActor (String) async -> JobState = { await JobState.read(label: $0) }
+        var startTime: @MainActor () async -> Date? = { await BackupModel.resticStartTime() }
+        var snapshots: @MainActor (String) async throws -> [Snapshot] = { try await Restic.snapshots(expectedScope: $0) }
+        var stats: @MainActor (String) async throws -> RepoStats = { try await Restic.stats(expectedScope: $0) }
+    }
+
+    init(dependencies: Dependencies = Dependencies(), startLoop: Bool = true) {
+        self.dependencies = dependencies
+        let initial = dependencies.loadConfig()
+        config = initial
+        paths = Paths.Scoped(home: dependencies.home, scope: initial.scope)
+        setupActive = !initial.found
+        if startLoop { Task { await self.refreshLoop() } }
     }
 
     private func refreshLoop() async {
@@ -80,75 +108,163 @@ final class BackupModel {
     }
 
     func refresh() async {
-        ConfigStore.shared.reload()
-        if scope != Paths.config.scope {
-            scope = Paths.config.scope
+        let current = dependencies.loadConfig()
+        if current != config { config = current }
+        let scope = current.scope
+        if paths.scope != scope {
             generation += 1
-            inventory = []; stats = nil; repoError = nil; usePrimary()
+            cancelStatsRefresh()
+            repositoryTask?.cancel()
+            repositoryTask = nil
+            paths = Paths.Scoped(home: dependencies.home, scope: scope)
+            stats = nil; statsMeasuredAt = nil; statsSource = nil; statsError = nil
+            inventory = []; repoError = nil; usePrimary()
+            lastSuccess = nil; progress = nil; runStartedAt = nil
             repositoryLoadedAt = nil; repositoryAttemptAt = nil
             statusSignature = nil; runs = []; issues = []; parsedLines = []; auditItems = []; auditedAt = nil
             startError = nil; recoveryMessage = nil
         }
         let token = generation
-        let successMarker = Self.readEpoch(Paths.lastSuccess)
-        schedulePending = FileManager.default.fileExists(atPath: Paths.pendingSchedule.path)
-        lastStart = Self.readEpoch(Paths.lastStart)
-        lastFinish = Self.readEpoch(Paths.lastFinish)
-        lastCheckMonth = Self.readText(Paths.lastCheck)
-        lastPruneDay = Self.readText(Paths.lastPrune)
-        let demo = SnapshotRunner.outputDirectory != nil && CommandLine.arguments.contains("--portfolio")
-        let watchdog = demo ? JobState(loaded: true) : await JobState.read(label: Paths.watchdogJob)
-        let wasBackingUp = isBackingUp
-        let job = demo ? JobState(loaded: true) : await JobState.read(label: Paths.backupJob)
-        guard token == generation else { return }
-        watchdogJob = watchdog
-        backupJob = job
-        if job.running { startError = nil }
+        var cached = CachedRepoStats.load(from: paths.statsCache)
+        if let cached { applyCache(cached) }
+        let successMarker = Self.readEpoch(paths.lastSuccess)
+        schedulePending = FileManager.default.fileExists(atPath: paths.pendingSchedule.path)
+        lastStart = Self.readEpoch(paths.lastStart)
+        lastFinish = Self.readEpoch(paths.lastFinish)
+        lastCheckMonth = Self.readText(paths.lastCheck)
+        lastPruneDay = Self.readText(paths.lastPrune)
         // status.log only changes a few times an hour; parse it only then.
-        let attributes = try? FileManager.default.attributesOfItem(atPath: Paths.statusLog.path(percentEncoded: false))
+        let attributes = try? FileManager.default.attributesOfItem(atPath: paths.statusLog.path(percentEncoded: false))
         let signature = "\((attributes?[.size] as? Int) ?? -1)-\((attributes?[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0)"
         if signature != statusSignature && statusSignature != "synthetic" {
             // Lossy decode: one malformed byte must not hide every run.
-            let text = (try? Data(contentsOf: Paths.statusLog)).map { String(decoding: $0, as: UTF8.self) } ?? ""
+            let text = (try? Data(contentsOf: paths.statusLog)).map { String(decoding: $0, as: UTF8.self) } ?? ""
             let parsed = await Task.detached { RunRecord.parseLines(text) }.value
             guard token == generation else { return }
             parsedLines = parsed
             statusSignature = signature
+            // A measurement may have been written while parsing a long log.
+            if cached == nil {
+                cached = CachedRepoStats.load(from: paths.statsCache)
+                if let cached { applyCache(cached) }
+            }
         }
+        if cached == nil { applyDailySize() }
+        let demo = SnapshotRunner.outputDirectory != nil && CommandLine.arguments.contains("--portfolio")
+        let watchdog = demo ? JobState(loaded: true) : await dependencies.job(Paths.watchdogJob)
+        guard token == generation else { return }
+        let wasBackingUp = isBackingUp
+        let job = demo ? JobState(loaded: true) : await dependencies.job(Paths.backupJob)
+        guard token == generation else { return }
+        watchdogJob = watchdog
+        backupJob = job
+        if job.running { startError = nil }
         // Reassign only on change: every view showing runs redraws when it is set.
         let latest = Array(RunRecord.markInterrupted(parsedLines, backupRunning: isBackingUp).reversed())
         if latest != runs { runs = latest; issues = Self.unresolved(latest) }
         lastSuccess = Self.successDate(marker: successMarker, runs: latest)
-        progress = isBackingUp ? LiveProgress.read(from: Paths.currentRun, startedAt: lastStart) : nil
-        runStartedAt = isBackingUp ? await Self.resticStartTime() : nil
-        diskFree = (try? Paths.home.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey]))?
+        progress = isBackingUp ? LiveProgress.read(from: paths.currentRun, startedAt: lastStart) : nil
+        let started = isBackingUp ? await dependencies.startTime() : nil
+        guard token == generation else { return }
+        runStartedAt = started
+        diskFree = (try? paths.home.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey]))?
             .volumeAvailableCapacityForImportantUsage
-        refreshedAt = .now
-        // A backup just finished: the snapshot list and sizes changed.
-        let stale = repositoryAttemptAt.map { Date.now.timeIntervalSince($0) > 600 } ?? true
-        if (wasBackingUp && !isBackingUp) || stale { Task { await loadRepository() } }
+        let now = dependencies.now()
+        refreshedAt = now
+        let stale = repositoryAttemptAt.map { now.timeIntervalSince($0) >= 600 } ?? true
+        if config.found && ((wasBackingUp && !isBackingUp) || stale) { startRepositoryLoad() }
     }
 
     func loadRepository() async {
-        guard !loadingRepository else { return }
+        await startRepositoryLoad().value
+    }
+
+    /// Reserve the request synchronously so overlapping ticks share the same inventory read.
+    @discardableResult
+    private func startRepositoryLoad() -> Task<Void, Never> {
+        if let repositoryTask { return repositoryTask }
         let token = generation
-        loadingRepository = true
-        repositoryAttemptAt = .now
-        defer { loadingRepository = false }
-        do {
-            async let list = Restic.snapshots()
-            async let size = Restic.stats()
-            let fresh = try await list
+        repositoryAttemptAt = dependencies.now()
+        let task = Task {
+            defer {
+                if token == generation {
+                    repositoryAttemptAt = dependencies.now()
+                    repositoryTask = nil
+                }
+            }
             guard token == generation else { return }
-            inventory = fresh
-            let totals = try await size
-            guard token == generation else { return }
-            stats = totals
-            repoError = nil
-            repositoryLoadedAt = .now
-        } catch {
-            if token == generation { repoError = error.localizedDescription }
+            do {
+                let fresh = try await dependencies.snapshots(paths.scope)
+                guard token == generation else { return }
+                inventory = fresh
+                repoError = nil
+                repositoryLoadedAt = dependencies.now()
+            } catch {
+                if token == generation { repoError = error.localizedDescription }
+            }
         }
+        repositoryTask = task
+        return task
+    }
+
+    private func applyCache(_ cached: CachedRepoStats, fromDisk: Bool = true) {
+        if fromDisk, statsSource == .cache("manual"), let measured = statsMeasuredAt, cached.measuredAt < measured { return }
+        let source = StatsSource.cache(cached.source)
+        guard stats != cached.repoStats || statsMeasuredAt != cached.measuredAt || statsSource != source else { return }
+        stats = cached.repoStats
+        statsMeasuredAt = cached.measuredAt
+        statsSource = source
+    }
+
+    private func applyDailySize() {
+        // Parsed lines are oldest first. Only backup records can be marked interrupted.
+        guard let run = parsedLines.last(where: { $0.kind == .size && $0.repositoryBytes != nil }),
+              let bytes = run.repositoryBytes else { return }
+        if statsSource == .statusLog, statsMeasuredAt == run.date, stats?.totalSize == bytes { return }
+        stats = RepoStats(totalSize: bytes, totalUncompressedSize: 0, compressionSpaceSaving: 0,
+                          totalBlobCount: 0, snapshotsCount: 0)
+        statsMeasuredAt = run.date
+        statsSource = .statusLog
+    }
+
+    @discardableResult
+    func refreshStats() -> Task<Void, Never> {
+        if let statsTask { return statsTask }
+        statsRequest += 1
+        let request = statsRequest
+        let token = generation
+        let scope = paths.scope
+        let url = paths.statsCache
+        refreshingStats = true
+        statsError = nil
+        let task = Task {
+            defer {
+                // Cancel can be followed immediately by a replacement in the same scope.
+                if token == generation && request == statsRequest {
+                    refreshingStats = false
+                    statsTask = nil
+                }
+            }
+            do {
+                try Task.checkCancellation()
+                let totals = try await dependencies.stats(scope)
+                guard token == generation, !Task.isCancelled else { return }
+                let measurement = CachedRepoStats(measuredAt: dependencies.now(), source: "manual", repoStats: totals)
+                try measurement.save(to: url)
+                applyCache(measurement, fromDisk: false)
+            } catch {
+                guard token == generation, !Task.isCancelled, !(error is CancellationError) else { return }
+                statsError = error.localizedDescription
+            }
+        }
+        statsTask = task
+        return task
+    }
+
+    func cancelStatsRefresh() {
+        statsTask?.cancel()
+        statsTask = nil
+        refreshingStats = false
     }
 
     func runAudit() async {
@@ -228,7 +344,8 @@ final class BackupModel {
 
     var health: Health {
         let base = Self.health(isBackingUp: isBackingUp, lastBackupRun: lastBackupRun, lastSuccess: lastSuccess, hasRuns: !runs.isEmpty,
-                    interval: Paths.jobInterval, watchdog: TimeInterval(Paths.config.watchdogHours) * 3600)
+                    interval: TimeInterval(config.backupIntervalMinutes * 60), watchdog: TimeInterval(config.watchdogHours) * 3600,
+                    now: dependencies.now())
         if issues.contains(where: { ($0.kind == .check || $0.kind == .restoreTest) && $0.outcome == .fail }) { return .failing }
         return attention != nil && base != .failing && base != .late ? .warning : base
     }
@@ -268,7 +385,7 @@ final class BackupModel {
         guard !schedulePending, backupJob.loaded, !isBackingUp else { return nil }
         let jobKinds: Set<RunRecord.Kind> = [.backup, .configs, .cleanup, .check, .size, .restoreTest]
         guard let finished = lastFinish ?? runs.first(where: { jobKinds.contains($0.kind) })?.date else { return nil }
-        return max(finished.addingTimeInterval(Paths.jobInterval), .now)
+        return max(finished.addingTimeInterval(TimeInterval(config.backupIntervalMinutes * 60)), dependencies.now())
     }
 
     func backUpNow() async {
