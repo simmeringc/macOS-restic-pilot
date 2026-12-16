@@ -6,7 +6,32 @@ struct SecurityView: View {
 
     private var config: BackupConfig { Paths.config }
 
-    /// Where the backup password lives on this Mac, plus the offline copy when the settings name one.
+    // Paths.config is lock-backed. Observe the model's refresh so edits and marker changes
+    // also reach the task while this screen remains open.
+    private var fingerprint: String {
+        _ = model.refreshedAt
+        return Audit.fingerprint(for: config, configDir: Paths.configDir)
+    }
+
+    @State private var pendingRefresh = false
+
+    nonisolated static func deletionText(_ item: AuditItem?) -> String {
+        guard let item, item.id == "nodelete" else { return "File deletion permission is unverified." }
+        switch (item.status, item.evidence) {
+        case (.pass, .verified): return "B2 did not grant permission to delete file versions."
+        case (.fail, .needsAttention): return "This key can delete file versions."
+        default: return "File deletion permission is unverified."
+        }
+    }
+
+    nonisolated static func verificationLabel(_ run: RunRecord) -> String {
+        switch run.outcome {
+        case .ok: run.kind == .check ? "Verified" : "Identical"
+        case .warn: "Incomplete"
+        default: run.outcome.label
+        }
+    }
+
     private var passwordPlaces: [KeyRow.Place] {
         [config.passwordFile == nil ? .keychain : .file] + (config.passwordManager.map { [.offline($0)] } ?? [])
     }
@@ -15,36 +40,53 @@ struct SecurityView: View {
     private var checks: [RunRecord] { Array(model.runs.filter { $0.kind == .check || $0.kind == .restoreTest }.prefix(24)) }
 
     var body: some View {
+        let current = fingerprint
+        let items = Audit.currentItems(model.auditItems, fingerprint: current)
         Form {
             RecoveryReadiness().id(config.scope)
             Section {
                 KeyRow(name: "Backup password", technical: "restic repository password",
                        purpose: "Encrypts your backups and unlocks them for a restore.",
                        places: passwordPlaces)
-                KeyRow(name: "Backup key", technical: config.b2KeyName.map { "B2 key \($0)" } ?? "B2 application key",
-                       purpose: "Lets this Mac upload to the \(Paths.bucket) bucket. It cannot delete anything.",
-                       places: [.keychain])
-                KeyRow(name: "Master key", technical: "B2 master application key",
-                       purpose: "Manages your Backblaze account and makes new keys. Never stored on this Mac.",
-                       places: config.passwordManager.map { [.offline($0)] } ?? [])
+                if config.isBackblaze {
+                    KeyRow(name: "Backup key", technical: config.b2KeyName.map { "B2 key \($0)" } ?? "B2 application key",
+                           purpose: Self.deletionText(items.first { $0.id == "nodelete" }), places: [.keychain])
+                    KeyRow(name: "Master key", technical: "B2 master application key",
+                           purpose: "Manages your account and creates keys. Keep it off this Mac.",
+                           places: config.passwordManager.map { [.offline($0)] } ?? [])
+                } else if config.needsStorageKey {
+                    KeyRow(name: "Storage key", technical: "S3 credentials",
+                           purpose: "Check access and deletion permissions with your storage provider.", places: [.keychain])
+                } else {
+                    KeyRow(name: "Storage access", technical: config.place,
+                           purpose: "Restic Pilot uses no separate storage key for this destination.", places: [])
+                }
             } header: {
                 Text("Keys")
             } footer: {
-                Text(keysFooter)
+                Text("Locations come from settings. Keep an independent copy of your password and storage access details off this Mac.")
                     .font(.caption).foregroundStyle(.secondary)
                     .multilineTextAlignment(.leading)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .fixedSize(horizontal: false, vertical: true)
             }
             Section {
-                if model.auditItems.isEmpty {
+                if items.isEmpty {
                     HStack { ProgressView().controlSize(.small); Text("Checking…").foregroundStyle(.secondary) }
                 }
-                ForEach(model.auditItems) { item in
+                ForEach(items) { item in
                     HStack(alignment: .top, spacing: 10) {
-                        Image(systemName: symbol(item.status)).foregroundStyle(tint(item.status)).font(.title3)
+                        Image(systemName: item.evidence == .selfReported ? "person.fill" : symbol(item.status))
+                            .foregroundStyle(item.evidence == .selfReported ? Color.secondary : tint(item.status)).font(.title3)
                         VStack(alignment: .leading, spacing: 2) {
-                            Text(item.title)
+                            HStack {
+                                Text(item.title)
+                                Spacer()
+                                Text(item.evidence.rawValue).font(.caption.weight(.medium))
+                                    .padding(.horizontal, 8).padding(.vertical, 3).background(.quaternary, in: Capsule())
+                                Text(item.checkedAt.formatted(date: .abbreviated, time: .shortened))
+                                    .font(.caption).monospacedDigit().foregroundStyle(.secondary)
+                            }
                             Text(item.detail).font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
                         }
                     }
@@ -53,15 +95,16 @@ struct SecurityView: View {
             } header: {
                 Text("Protections")
             } footer: {
-                if let date = model.auditedAt {
-                    Text("Checked \(Format.relative(date).lowercased()) against B2 and this Mac.")
+                if !items.isEmpty, let date = model.auditedAt {
+                    Text("Checked \(Format.relative(date).lowercased()).")
                         .font(.caption).foregroundStyle(.secondary)
                         .frame(maxWidth: .infinity, alignment: .leading)
                 }
             }
             Section("Encryption") {
                 LabeledContent("Backup data", value: "Encrypted by restic before upload (AES-256)")
-                LabeledContent("This Mac", value: "FileVault")
+                let vault = items.first { $0.id == "filevault" }
+                LabeledContent("FileVault on this Mac", value: vault?.status == .pass ? "On" : vault?.status == .fail ? "Off" : "Unverified")
                 LabeledContent("Repository password", value: passwordPlaces.map(\.label).joined(separator: " and "))
             }
             Section {
@@ -70,17 +113,17 @@ struct SecurityView: View {
                 }
                 ForEach(checks) { run in
                     LabeledContent {
-                        Label(run.outcome == .ok ? (run.kind == .check ? "Verified" : "Identical") : "Failed",
+                        Label(Self.verificationLabel(run),
                               systemImage: run.outcome.symbol).foregroundStyle(run.outcome.tint)
                     } label: {
-                        Text(run.kind == .check ? "Data check" : "Restore test")
+                        Text(run.kind == .check ? "Data check" + (run.checkSubset.map { " (\($0))" } ?? "") : "Restore test")
                         Text(run.date.formatted(date: .abbreviated, time: .shortened) + (run.outcome == .ok ? "" : " · \(run.summary)"))
                     }
                 }
             } header: {
                 Text("Verification history")
             } footer: {
-                Text("Data check: restic downloads \(config.checkSubset) of the backup and verifies every checksum. Restore test: \(config.restoreTestFiles) random files are restored and compared byte for byte with the originals.")
+                Text("The monthly check uses a \(config.checkSubset) sample. The restore test compares up to \(config.restoreTestFiles) random files with the originals.")
                     .font(.caption).foregroundStyle(.secondary)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .fixedSize(horizontal: false, vertical: true)
@@ -97,15 +140,18 @@ struct SecurityView: View {
                 .disabled(model.auditing)
             }
         }
-        .task { if model.auditItems.isEmpty { await model.runAudit() } }
+        .task(id: current) {
+            guard !Task.isCancelled, items.isEmpty else { return }
+            // A prior configuration's audit may still own the model. Retry once when it ends.
+            if model.auditing { pendingRefresh = true }
+            else { await model.runAudit() }
+        }
+        .onChange(of: model.auditing) { _, busy in
+            guard !busy, pendingRefresh else { return }
+            pendingRefresh = false
+            if items.isEmpty { Task { await model.runAudit() } }
+        }
         .navigationTitle("Security")
-    }
-
-    private var keysFooter: String {
-        let source = config.passwordFile == nil ? "the backup password and backup key from Keychain" : "the backup password from its file and the backup key from Keychain"
-        let lost = config.passwordManager.map { "If this Mac is lost, \($0) has what a restore needs: the backup password, and the master key to make a new backup key." }
-            ?? "Keep the backup password and the master key somewhere off this Mac, such as a password manager: a restore on a new Mac needs both. Set PASSWORD_MANAGER in the settings to show where."
-        return "The hourly backup reads \(source), so it runs without asking you. " + lost
     }
 
     private func symbol(_ status: AuditItem.Status) -> String {
@@ -131,9 +177,9 @@ private struct KeyRow: View {
         case keychain, file, offline(String)
         var label: String {
             switch self {
-            case .keychain: "Keychain on this Mac"
-            case .file: "File on this Mac"
-            case .offline(let name): name
+            case .keychain: "Keychain (configured)"
+            case .file: "File (configured)"
+            case .offline(let name): "\(name) (Self-reported)"
             }
         }
         var symbol: String {
