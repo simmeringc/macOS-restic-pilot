@@ -150,7 +150,7 @@ final class MenuBarController: NSObject, NSWindowDelegate {
     private let model: BackupModel
     private let statusItem: NSStatusItem
     private let panel: MenuBarPanel
-    private let backdrop: NSVisualEffectView
+    private let container: NSView
 
     private var hostingView: NSHostingView<AnyView>?
     private var activeAnchor: MenuBarPlacement.Anchor?
@@ -180,16 +180,15 @@ final class MenuBarController: NSObject, NSWindowDelegate {
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient, .ignoresCycle]
         self.panel = panel
 
-        let backdrop = NSVisualEffectView()
-        backdrop.material = .popover
-        backdrop.blendingMode = .behindWindow
-        backdrop.state = .active
-        backdrop.wantsLayer = true
-        backdrop.layer?.cornerRadius = Self.cornerRadius
-        backdrop.layer?.cornerCurve = .continuous
-        backdrop.layer?.masksToBounds = true
-        self.backdrop = backdrop
-        panel.contentView = backdrop
+        // Solid adaptive panel surface keeps Light and Dark Mode text crisp over any dark or bright
+        // window behind the menu bar and avoids behind-window blur compositing on open.
+        let container = NSView()
+        container.wantsLayer = true
+        container.layer?.cornerRadius = Self.cornerRadius
+        container.layer?.cornerCurve = .continuous
+        container.layer?.masksToBounds = true
+        self.container = container
+        panel.contentView = container
 
         super.init()
 
@@ -342,12 +341,12 @@ final class MenuBarController: NSObject, NSWindowDelegate {
         // the top edge beneath the menu bar instead of resizing from AppKit's bottom-left origin.
         host.sizingOptions = []
         host.translatesAutoresizingMaskIntoConstraints = false
-        backdrop.addSubview(host)
+        container.addSubview(host)
         NSLayoutConstraint.activate([
-            host.leadingAnchor.constraint(equalTo: backdrop.leadingAnchor),
-            host.trailingAnchor.constraint(equalTo: backdrop.trailingAnchor),
-            host.topAnchor.constraint(equalTo: backdrop.topAnchor),
-            host.bottomAnchor.constraint(equalTo: backdrop.bottomAnchor),
+            host.leadingAnchor.constraint(equalTo: container.leadingAnchor),
+            host.trailingAnchor.constraint(equalTo: container.trailingAnchor),
+            host.topAnchor.constraint(equalTo: container.topAnchor),
+            host.bottomAnchor.constraint(equalTo: container.bottomAnchor),
         ])
         hostingView = host
     }
@@ -465,9 +464,10 @@ private struct MenuPanelContainer: View {
         MenuPanel(onDismiss: onDismiss, availableHeight: availableHeight)
             .environment(model)
             .fixedSize(horizontal: false, vertical: true)
+            .background(Color(nsColor: .windowBackgroundColor))
             .overlay(
                 RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                    .strokeBorder(Color(nsColor: .separatorColor).opacity(0.6), lineWidth: 0.75)
+                    .strokeBorder(Color(nsColor: .separatorColor).opacity(0.8), lineWidth: 0.75)
                     .allowsHitTesting(false)
             )
             .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))

@@ -5,7 +5,7 @@ struct MenuPanel: View {
     var onDismiss: () -> Void = {}
     var availableHeight: CGFloat = .infinity
     @State private var detailsExpanded = false
-    @State private var statusHeight: CGFloat = 300
+    @State private var statusHeight: CGFloat?
     @State private var footerHeight: CGFloat = 96
     @Environment(BackupModel.self) private var model
     @Environment(\.openWindow) private var openWindow
@@ -33,14 +33,21 @@ struct MenuPanel: View {
     // the clicked screen, which may have less room than the main display.
     private var status: some View {
         let inset: CGFloat = 16
+        let maxStatusHeight = max(1, availableHeight - footerHeight - 2 * inset)
         return VStack(spacing: 0) {
-            ScrollView {
+            if let statusHeight, statusHeight > maxStatusHeight {
+                ScrollView {
+                    statusContent
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .onGeometryChange(for: CGFloat.self) { ceil($0.size.height) } action: { self.statusHeight = $0 }
+                }
+                .scrollBounceBehavior(.basedOnSize)
+                .frame(height: maxStatusHeight)
+            } else {
                 statusContent
                     .frame(maxWidth: .infinity, alignment: .leading)
-                    .onGeometryChange(for: CGFloat.self) { ceil($0.size.height) } action: { statusHeight = $0 }
+                    .onGeometryChange(for: CGFloat.self) { ceil($0.size.height) } action: { self.statusHeight = $0 }
             }
-            .scrollBounceBehavior(.basedOnSize)
-            .frame(height: min(statusHeight, max(1, availableHeight - footerHeight - 2 * inset)))
             VStack(spacing: 14) {
                 Divider()
                 actions
@@ -193,6 +200,7 @@ private struct MenuPanelSecondaryButtonStyle: ButtonStyle {
         let border = highlighted ? Color.primary.opacity(0.26) : Color(nsColor: .separatorColor)
         return configuration.label
             .foregroundStyle(.primary)
+            .padding(.horizontal, 10)
             .frame(maxWidth: .infinity, minHeight: 32)
             .background {
                 shape.fill(surface.opacity(highlighted ? 1 : 0.92))
