@@ -137,6 +137,36 @@ calls 8
 cmp -s "$brewfile" "$prefix/packages" || fail "failed export was not retried"
 ok "future and expired stamps trigger checks and failed exports preserve both files"
 
+intel="$T/intel-brew"
+mkdir -p "$intel/bin" "$intel/Homebrew/bin" "$intel/Cellar"
+cat > "$intel/Homebrew/bin/brew" <<'BREW'
+#!/bin/zsh
+root=${0:A:h:h:h}
+print -r -- "$*" >> "$root/calls"
+[[ "$HOMEBREW_NO_AUTO_UPDATE" == 1 && "$HOMEBREW_NO_ENV_HINTS" == 1 ]] || exit 2
+cat "$root/packages" > "${3#--file=}" || exit 4
+BREW
+chmod 755 "$intel/Homebrew/bin/brew"
+ln -s ../Homebrew/bin/brew "$intel/bin/brew"
+print 'brew "intel-one"' > "$intel/packages"
+sleep 1
+touch "$intel/Cellar"
+BREW_BIN="$intel/bin/brew" mirror
+[[ $(wc -l < "$intel/calls") -eq 1 ]] || fail "symlinked brew did not export on Cellar change"
+cmp -s "$brewfile" "$intel/packages" || fail "symlinked brew did not publish Brewfile"
+BREW_BIN="$intel/bin/brew" mirror
+[[ $(wc -l < "$intel/calls") -eq 1 ]] || fail "symlinked brew reran without Cellar change"
+sleep 1
+print 'brew "intel-two"' > "$intel/packages"
+touch "$intel/Cellar"
+BREW_BIN="$intel/bin/brew" mirror
+[[ $(wc -l < "$intel/calls") -eq 2 ]] || fail "symlinked brew missed Cellar update"
+cmp -s "$brewfile" "$intel/packages" || fail "symlinked brew did not update Brewfile"
+rm -f "$brewfile"
+BREW_BIN="$T/nonexistent-brew" mirror
+[[ ! -e "$brewfile" ]] || fail "non-executable BREW_BIN fell back to another brew"
+ok "symlinked Homebrew prefix detects Cellar changes and explicit missing BREW_BIN skips fallback"
+
 print 'BREWFILE="no"' >> "$BACKUP_MONITOR_CONFIG_DIR/config"
 mkdir -p "$DEST/home/saved" "$DEST/home/shared"
 print keep > "$DEST/home/saved/data"

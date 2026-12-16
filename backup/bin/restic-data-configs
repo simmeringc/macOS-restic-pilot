@@ -186,9 +186,10 @@ brewfile_current() {
 
 if [[ "$BREWFILE" == yes ]]; then
   brew=${BREW_BIN:-/opt/homebrew/bin/brew}
-  [[ -x "$brew" ]] || brew=/usr/local/bin/brew
+  [[ -n "$BREW_BIN" || -x "$brew" ]] || brew=/usr/local/bin/brew
   if [[ -x "$brew" ]]; then
-    brew_prefix=${BREW_PREFIX:-${brew:A:h:h}}
+    brew_prefix=${BREW_PREFIX:-${brew:a:h:h}}
+    [[ -n "$BREW_PREFIX" || -d "$brew_prefix/Cellar" || -d "$brew_prefix/Caskroom" ]] || brew_prefix=${brew:A:h:h}
     stamp="$LOGDIR/last-brewfile-check"
     now=$(date +%s) || exit $?
     brewfile_current && exit 0
