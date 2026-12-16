@@ -47,6 +47,35 @@ lastgood() { [[ -f "$LOGDIR/last-success" ]] && date -r "$(cat "$LOGDIR/last-suc
 line() { print -r -- "$(date '+%Y-%m-%d %H:%M') $*" >> "$STATUS"; }
 header() { print -r -- "===== $(date '+%Y-%m-%d %H:%M:%S') $1" >> "$FULL"; }
 
+# Remove stale repository locks left by interrupted or offline runs. Plain `unlock`
+# (never --remove-all) leaves active locks from restores or other Macs alone.
+# Returns 0 only when at least one stale lock was removed.
+unlock_stale() {
+  local uout urc
+  uout=$("$RESTIC" unlock 2>&1)
+  urc=$?
+  if (( urc != 0 )) || print -r -- "$uout" | grep -qE 'successfully removed [1-9][0-9]* locks?'; then
+    header "unlock"
+    print -r -- "$uout" >> "$FULL"
+  fi
+  (( urc == 0 )) && print -r -- "$uout" | grep -qE 'successfully removed [1-9][0-9]* locks?'
+}
+
+# Pick the clearest error line from plain restic output for status.log and alerts.
+# Ignore transient retry lines, shorten $HOME to ~, avoid double quotes in the quoted
+# field, and keep both leading context and trailing root cause within 160 characters.
+first_reason() {
+  local filtered
+  filtered=$(print -r -- "$1" | grep -vE 'returned error, retrying|operation successful after')
+  {
+    print -r -- "$filtered" | grep -iE '^Fatal:'
+    print -r -- "$filtered" | grep -iE '^unable to '
+    print -r -- "$filtered" | grep -iE '^(error|Load\(|Save\(|Stat\(|Remove\()'
+    print -r -- "$filtered" | grep -vE '^[[:space:]]*$' | tail -1
+  } | head -1 | /usr/bin/jq -Rr --arg home "$HOME" --arg sq "'" \
+    'split($home) | join("~") | gsub("\""; $sq) | gsub("[\r\n]"; " ") | gsub("  +"; " ") | sub("^ +"; "") | sub(" +$"; "") | if length > 160 then .[0:60] + "…" + .[-99:] else . end' 2>/dev/null
+}
+
 # One run at a time. A run that outlasts the hour makes the next one skip.
 if ! mkdir "$LOCK" 2>/dev/null; then
   if pgrep -f "$RESTIC_BUSY" >/dev/null; then line "SKIP previous run still going"; exit 0; fi
@@ -92,8 +121,17 @@ EXCLUDE_ARGS=(--exclude-caches --exclude-cloud-files --exclude "$LOGDIR/current-
 # restic writes progress to stdout and per-file errors to stderr; both are kept for the counts below.
 # --group-by host: the parent snapshot (used to skip unchanged files) is this Mac's latest one, even
 # if the folder list changed. Same grouping as forget below. Without it, a changed list rereads every file.
-RESTIC_PROGRESS_FPS=0.2 /usr/bin/caffeinate -i "$RESTIC" backup "${PATHS[@]}" "${EXCLUDE_ARGS[@]}" --host "$RESTIC_HOST" --group-by host --json > "$LOGDIR/current-run.jsonl" 2>"$LOGDIR/current-errors.jsonl"
+run_backup() {
+  RESTIC_PROGRESS_FPS=0.2 /usr/bin/caffeinate -i "$RESTIC" backup "${PATHS[@]}" "${EXCLUDE_ARGS[@]}" --host "$RESTIC_HOST" --group-by host --json > "$LOGDIR/current-run.jsonl" 2>"$LOGDIR/current-errors.jsonl"
+}
+run_backup
 rc=$?
+# Exit 11 means the repository is locked. Clear stale locks and retry once only if one was removed.
+if (( rc == 11 )) && unlock_stale; then
+  header "backup"
+  run_backup
+  rc=$?
+fi
 out=$(<"$LOGDIR/current-run.jsonl")
 errout=$(<"$LOGDIR/current-errors.jsonl")
 print -r -- "$out" | grep -v '"message_type":"status"' >> "$FULL"
@@ -114,7 +152,8 @@ dur=$(( $(date +%s) - start ))
 # Bytes actually uploaded (after compression), the same number Snapshots shows.
 sum=$(print -r -- "$out" | grep '"message_type":"summary"' | /usr/bin/jq -r \
   '"snapshot \(.snapshot_id[0:8])  \(.files_new) new, \(.files_changed) changed  +\(.data_added_packed) bytes"' 2>/dev/null)
-err=$(print -r -- "$out"$'\n'"$errout" | grep -E '"message_type":"(error|exit_error)"' | tail -1 | /usr/bin/jq -r '.message // .error.message' 2>/dev/null)
+err=$(print -r -- "$out"$'\n'"$errout" | grep -E '"message_type":"(error|exit_error)"' | tail -1 | /usr/bin/jq -r '(.message // .error.message // empty) | gsub("[\r\n]+"; " ")' 2>/dev/null)
+[[ -z "$err" ]] && err=$(first_reason "$out"$'\n'"$errout")
 
 if (( rc == 0 )); then
   line "OK   $sum  ${dur}s"
@@ -165,9 +204,10 @@ fi
 # Daily: forget old snapshots and prune.
 today=$(date +%Y-%m-%d)
 if [[ "$(cat "$LOGDIR/last-prune" 2>/dev/null)" != "$today" ]]; then
+  unlock_stale || true
   header "forget"
   t0=$(date +%s)
-  result=$(/usr/bin/caffeinate -i "$RESTIC" forget --host "$RESTIC_HOST" --group-by host \
+  result=$(/usr/bin/caffeinate -i "$RESTIC" forget --retry-lock=15m --host "$RESTIC_HOST" --group-by host \
     --keep-within-hourly "$KEEP_HOURLY" --keep-within-daily "$KEEP_DAILY" --prune 2>&1)
   frc=$?
   print -r -- "$result" >> "$FULL"
@@ -178,7 +218,13 @@ if [[ "$(cat "$LOGDIR/last-prune" 2>/dev/null)" != "$today" ]]; then
     size=$("$RESTIC" stats --mode raw-data --json --no-lock 2>/dev/null | /usr/bin/jq -r '.total_size // empty')
     [[ -n "$size" ]] && line "OK   repository size $size bytes"
   else
-    line "FAIL forget+prune  \"see ${FULL:t}\""; notify "Cleanup failed" "Old snapshots were not removed. Details in ${FULL:t}."
+    reason=$(first_reason "$result")
+    line "FAIL forget+prune  \"${reason:-see ${FULL:t}}\""
+    if [[ -n "$reason" ]]; then
+      notify "Cleanup failed" "${reason%.}. Details in ${FULL:t}."
+    else
+      notify "Cleanup failed" "Old snapshots were not removed. Details in ${FULL:t}."
+    fi
   fi
 fi
 
@@ -186,13 +232,23 @@ fi
 # not every hour: each attempt downloads the whole subset and counts against the B2 download cap.
 month=$(date +%Y-%m)
 if [[ "$(cat "$LOGDIR/last-check" 2>/dev/null)" != "$month" && "$(cat "$LOGDIR/check-attempt" 2>/dev/null)" != "$today" ]]; then
+  unlock_stale || true
   header "check"
   print -r -- "$today" > "$LOGDIR/check-attempt"
   t0=$(date +%s)
-  if /usr/bin/caffeinate -i "$RESTIC" check --retry-lock=60m --read-data-subset="$CHECK_SUBSET" >> "$FULL" 2>&1; then
+  cresult=$(/usr/bin/caffeinate -i "$RESTIC" check --retry-lock=60m --read-data-subset="$CHECK_SUBSET" 2>&1)
+  crc=$?
+  print -r -- "$cresult" >> "$FULL"
+  if (( crc == 0 )); then
     print -r -- "$month" > "$LOGDIR/last-check"; line "OK   check $CHECK_SUBSET  $(( $(date +%s) - t0 ))s"
   else
-    line "FAIL check $CHECK_SUBSET  \"see ${FULL:t}\""; notify "Backup check failed" "Backup data in B2 may be damaged. Details in ${FULL:t}."
+    reason=$(first_reason "$cresult")
+    line "FAIL check $CHECK_SUBSET  \"${reason:-see ${FULL:t}}\""
+    if [[ -n "$reason" ]]; then
+      notify "Backup check failed" "${reason%.}. Details in ${FULL:t}."
+    else
+      notify "Backup check failed" "Backup data may be damaged. Details in ${FULL:t}."
+    fi
   fi
 fi
 

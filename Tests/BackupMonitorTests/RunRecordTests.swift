@@ -57,6 +57,12 @@ import Testing
         #expect(size.kind == .size && size.repositoryBytes == 1_000_000_000_000 && size.isBookkeeping)
         let check = try parse("2026-10-07 15:03 OK   check 5%  790s")
         #expect(check.kind == .check && check.duration == 790)
+        let cleanupFail = try parse(#"2026-10-07 15:04 FAIL forget+prune  "unable to create lock in backend: repository is already locked by PID 555""#)
+        #expect(cleanupFail.kind == .cleanup && cleanupFail.outcome == .fail)
+        #expect(cleanupFail.summary == "Failed: unable to create lock in backend: repository is already locked by PID 555")
+        let checkFail = try parse(#"2026-10-07 15:05 FAIL check 5%  "Fatal: repository contains errors""#)
+        #expect(checkFail.kind == .check && checkFail.outcome == .fail)
+        #expect(checkFail.summary == "Failed: Fatal: repository contains errors")
         let skip = try parse("2026-10-07 16:00 SKIP previous run still going")
         #expect(skip.kind == .backup && skip.outcome == .skip)
     }

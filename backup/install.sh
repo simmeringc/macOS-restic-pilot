@@ -108,7 +108,7 @@ backup_running() {
   if $LAUNCHCTL print "gui/$UID_/$BACKUP_LABEL" 2>/dev/null | grep -E '^[[:space:]]*state = running$' >/dev/null; then
     return 0
   fi
-  [[ -d $LOG_DIR/.running ]] && /usr/bin/pgrep -f "^${RESTIC_BIN:-/opt/homebrew/bin/restic} (backup|forget|prune|check)" >/dev/null
+  [[ -d $LOG_DIR/.running ]] && /usr/bin/pgrep -f "^${RESTIC_BIN:-/opt/homebrew/bin/restic} (backup|forget|prune|check|unlock)" >/dev/null
 }
 
 # Keep a copy of a file before it is replaced or removed, unless this installer put it there

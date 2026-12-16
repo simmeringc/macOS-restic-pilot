@@ -45,7 +45,7 @@ PATHS_FILE="$BM_CONFIG_DIR/backup-paths"
 EXCLUDES="$BM_CONFIG_DIR/excludes"
 MIRROR_RULES="$BM_CONFIG_DIR/mirror-rules"
 # restic's own commands, as pgrep sees them: used to tell whether a run is going.
-RESTIC_BUSY="^$RESTIC_BIN (backup|forget|prune|check)"
+RESTIC_BUSY="^$RESTIC_BIN (backup|forget|prune|check|unlock)"
 
 if [[ "$ZSH_EVAL_CONTEXT" == toplevel ]]; then
   show() { printf '%-22s %s\n' "$1" "${2//$HOME/~}"; }

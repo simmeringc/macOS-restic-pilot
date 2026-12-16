@@ -100,11 +100,48 @@ case $1 in
       print -r -- "settings lock missing" >> "$HOME/commands"
       exit 9
     fi
+    if [[ $MODE == stale-lock && -e "$HOME/stale-lock" ]]; then
+      print -u2 -r -- "unable to create lock in backend: repository is already locked by PID 999 on test"
+      exit 11
+    fi
+    if [[ $MODE == live-lock ]]; then
+      print -u2 -r -- "unable to create lock in backend: repository is already locked by PID 555 on other-mac"
+      exit 11
+    fi
     print -r -- '{"message_type":"summary","snapshot_id":"12345678","files_new":1,"files_changed":0,"data_added_packed":120}'
     case $MODE in
       partial) print -u2 -r -- '{"message_type":"error","error":{"message":"permission denied"}}'; exit 3 ;;
       moved) print -r -- 'RESTIC_REPOSITORY="/nonexistent/other"' >> "$BACKUP_MONITOR_CONFIG_DIR/config" ;;
     esac ;;
+  unlock)
+    for arg in "$@"; do [[ $arg != --remove-all ]] || exit 9; done
+    if [[ -e "$HOME/stale-lock" ]]; then
+      rm -f "$HOME/stale-lock"
+      print -r -- "successfully removed 1 locks"
+    else
+      print -r -- "repository mock opened"
+    fi ;;
+  forget)
+    [[ " $* " == *" --retry-lock=15m "* ]] || exit 7
+    [[ ! -e "$HOME/stale-lock" ]] || exit 11
+    if [[ $MODE == forget-locked ]]; then
+      print -u2 -r -- "repo already locked, waiting up to 15m0s for the lock"
+      print -u2 -r -- "unable to create lock in backend: repository is already locked by PID 555 on other-mac"
+      print -u2 -r -- "the \`unlock\` command can be used to remove stale locks"
+      exit 11
+    fi
+    print -r -- "remove 2 snapshots" ;;
+  stats)
+    print -r -- '{"total_size":4096}' ;;
+  check)
+    [[ " $* " == *" --retry-lock=60m "* ]] || exit 7
+    [[ ! -e "$HOME/stale-lock" ]] || exit 11
+    if [[ $MODE == check-fail ]]; then
+      print -u2 -r -- "Load(<data/abcd>, 1024, 0) returned error, retrying after 1s: unexpected EOF"
+      print -u2 -r -- "Fatal: repository contains errors"
+      exit 1
+    fi
+    print -r -- "no errors were found" ;;
   snapshots)
     /usr/bin/jq -cn --arg root "$HOME/Projects" '[{id:"12345678",time:"2020-01-01T12:00:00.000Z",paths:[$root]}]' ;;
   ls)
@@ -161,5 +198,53 @@ print -r -- 'RESTORE_TEST_FILES=41' >> "$BM_CONFIG"
 "$BIN_DIR/restic-data-restore-test" || fail "restore sample was capped below 41"
 grep -q 'OK   restore test  41 files matched' "$LOG/status.log" || fail "requested sample was not checked"
 ok "restore tests can check more than 40 files"
+
+# Stale lock recovery and clearer maintenance failure reasons.
+today=$(date +%Y-%m-%d)
+month=$(date +%Y-%m)
+print -r -- "$today" > "$LOG/last-prune"
+print -r -- "$month" > "$LOG/last-check"
+print -r -- "$month" > "$LOG/last-restore-test"
+
+: > "$HOME/commands"; : > "$CALLS"; : > "$LOG/status.log"
+: > "$HOME/stale-lock"
+MODE=stale-lock "$BIN_DIR/restic-data-backup" || fail "backup did not recover from a stale exclusive lock"
+[[ ! -e "$HOME/stale-lock" ]] || fail "stale lock was not removed during backup retry"
+[[ $(grep -c ' backup ' "$HOME/commands") -eq 2 && $(grep -c ' unlock$' "$HOME/commands") -eq 1 ]] || fail "unexpected commands on stale-lock retry: $(<"$HOME/commands")"
+grep -q 'OK   snapshot 12345678' "$LOG/status.log" || fail "recovered backup did not record OK"
+ok "backup clears a stale exclusive lock and retries once"
+
+: > "$HOME/commands"; : > "$CALLS"; : > "$LOG/status.log"
+MODE=live-lock "$BIN_DIR/restic-data-backup" && fail "live lock was ignored" || rc=$?
+[[ $rc == 11 && $(grep -c ' backup ' "$HOME/commands") -eq 1 && $(grep -c ' unlock$' "$HOME/commands") -eq 1 ]] || fail "unexpected commands on live lock (rc=$rc): $(<"$HOME/commands")"
+grep -q 'FAIL exit 11  no snapshot  "unable to create lock in backend: repository is already locked by PID 555 on other-mac"' "$LOG/status.log" || fail "live lock failure reason missing: $(<"$LOG/status.log")"
+grep -q '^Backup failed|unable to create lock in backend: repository is already locked by PID 555 on other-mac' "$CALLS" || fail "live lock alert missing: $(<"$CALLS")"
+ok "backup does not retry a live lock and surfaces the lock error"
+
+: > "$HOME/commands"; : > "$CALLS"; : > "$LOG/status.log"
+rm -f "$LOG/last-prune"
+: > "$HOME/stale-lock"
+"$BIN_DIR/restic-data-backup" || fail "daily forget+prune failed with a stale lock present"
+[[ ! -e "$HOME/stale-lock" ]] || fail "stale lock was not removed before forget+prune"
+grep -q 'OK   forget+prune  removed 2 snapshots' "$LOG/status.log" || fail "forget+prune did not succeed: $(<"$LOG/status.log")"
+grep -q 'OK   repository size 4096 bytes' "$LOG/status.log" || fail "repository size not recorded after forget+prune"
+ok "daily cleanup clears stale locks before forget+prune and passes --retry-lock"
+
+: > "$HOME/commands"; : > "$CALLS"; : > "$LOG/status.log"
+rm -f "$LOG/last-prune"
+MODE=forget-locked "$BIN_DIR/restic-data-backup" || fail "backup run failed when forget+prune failed"
+grep -q 'FAIL forget+prune  "unable to create lock in backend: repository is already locked by PID 555 on other-mac"' "$LOG/status.log" || fail "cleanup failure reason missing: $(<"$LOG/status.log")"
+grep -q '^Cleanup failed|unable to create lock in backend: repository is already locked by PID 555 on other-mac\. Details in restic-' "$CALLS" || fail "cleanup alert reason missing: $(<"$CALLS")"
+ok "failed cleanup logs and alerts the real error reason"
+
+: > "$HOME/commands"; : > "$CALLS"; : > "$LOG/status.log"
+print -r -- "$today" > "$LOG/last-prune"
+rm -f "$LOG/last-check" "$LOG/check-attempt"
+: > "$HOME/stale-lock"
+MODE=check-fail "$BIN_DIR/restic-data-backup" || fail "backup run failed when check failed"
+[[ ! -e "$HOME/stale-lock" ]] || fail "stale lock was not removed before check"
+grep -q 'FAIL check 5%  "Fatal: repository contains errors"' "$LOG/status.log" || fail "check failure reason missing or picked retry noise: $(<"$LOG/status.log")"
+grep -q '^Backup check failed|Fatal: repository contains errors\. Details in restic-' "$CALLS" || fail "check alert reason missing: $(<"$CALLS")"
+ok "monthly check clears stale locks and surfaces the real error without retry noise"
 
 print "$pass script checks passed"
