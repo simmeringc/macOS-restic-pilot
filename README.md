@@ -10,7 +10,7 @@
 <h1 align="center">macOS Backup &amp; Recovery with restic and Backblaze&nbsp;B2</h1>
 
 <p align="center">
-  Private, encrypted, hourly Mac backups with native status monitoring, coverage verification, and non-destructive recovery—without a cloud sync subscription.
+  Hourly, encrypted backups of your Mac that you fully control, with a native app to watch over them and restore from them.
 </p>
 
 <p align="center">
@@ -20,7 +20,7 @@
   <a href="https://restic.net/"><img src="https://img.shields.io/badge/restic-0.19%2B-2F6EB5.svg" alt="restic 0.19+"></a>
 </p>
 
-Restic Pilot pairs a native SwiftUI menu-bar app with independent `launchd` jobs built on [restic](https://restic.net/). Back up selected folders or your entire home folder to [Backblaze B2](https://www.backblaze.com/cloud-storage), a local drive, SFTP, or a restic server—and recover any deleted file or earlier version into a fresh folder without overwriting current work.
+Restic Pilot is a native Mac app for [restic](https://restic.net/) backups. Independent `launchd` jobs back up your home folder or selected folders to [Backblaze B2](https://www.backblaze.com/cloud-storage), a local drive, SFTP, or a restic server, and the app shows their health from the menu bar. Deleted files and earlier versions restore into a new folder, so your current work is never overwritten.
 
 <a href="docs/images/overview-light.png">
   <picture>
@@ -45,14 +45,11 @@ Restic Pilot pairs a native SwiftUI menu-bar app with independent `launchd` jobs
 
 ## Why Restic Pilot
 
-restic is one of the best backup engines available—fast, deduplicated, encrypted snapshots with complete control over what gets backed up, how often it runs, and how long history is kept. The catch is that it lives entirely in the terminal, with no native Mac UI to watch health, verify coverage, or recover files without guessing.
+If you want full control over how your Mac is backed up, restic is hard to beat. You decide exactly which folders go into each snapshot, what gets skipped, when backups run, and how much history to keep, such as every hourly snapshot for a week and one a day for 90 days. Your data is [encrypted on your Mac](https://restic.readthedocs.io/en/stable/100_references.html) before it leaves, and the repository can live on a local drive, an SFTP server, or usage-billed storage like Backblaze B2, where you [pay only for what you store](https://www.backblaze.com/cloud-storage/pricing).
 
-Restic Pilot puts a native macOS cockpit in front of restic, backed by plain files and structured logs that humans and agents can inspect directly:
+The catch is that restic is a command-line tool with no interface of its own. Nothing tells you whether the last backup finished, whether a folder you care about is actually included, or which snapshot still holds a file you deleted last week. Answering those questions means reading logs and typing commands, whether you do it yourself or ask an agent to.
 
-- **Total control, no sync lock-in.** Pick the exact folders, skip rules, schedule, rolling retention, and compaction cadence you want—without rigid subscriptions like [Dropbox](https://www.dropbox.com/plans) or [Google Drive](https://workspace.google.com/products/drive/).
-- **Pay only for what you store.** [Backblaze B2 bills by usage](https://www.backblaze.com/cloud-storage/pricing), or point restic at a local drive, SFTP host, or restic server.
-- **Fast and private by default.** After the first backup, [restic uploads only changed chunks](https://restic.readthedocs.io/en/stable/040_backup.html) and [encrypts every byte locally](https://restic.readthedocs.io/en/stable/100_references.html) before anything leaves your Mac.
-- **Proof, not hope.** Confirm exact files exist in snapshots, restore earlier versions into a fresh folder, and run SHA-256 recovery drills anytime.
+Restic Pilot is that missing interface. It answers those questions at a glance and turns a restore into a few clicks, while restic keeps doing the real work underneath. Settings stay in plain text files and every run is logged, so an agent can check on your backups as easily as you can.
 
 ## Getting started
 
@@ -64,7 +61,7 @@ cd restic-pilot
 make app
 ```
 
-1. **Choose a mode and destination.** Create a new backup, connect to an existing repository, or open a replacement Mac in read-only recovery mode—then enter your B2 bucket/key or a local, SFTP, or restic server path.
+1. **Choose a mode and destination.** Create a new backup, connect to an existing repository, or recover an existing Mac in read-only mode. Then enter your B2 bucket and key, or a local, SFTP, or restic server path.
 2. **Set credentials and Mac name.** Save the generated repository password (or enter your existing one). Read-only recovery stages tools without starting scheduled jobs so you can restore first and enable backups later.
 3. **Pick folders and schedule.** Protect your home folder or selected subfolders, review [what is skipped](#what-is-skipped), and choose your backup interval, retention, and monthly check size.
 4. **Grant Full Disk Access** to restic using the path shown in setup, then click **Set Up**.
@@ -86,14 +83,19 @@ Useful installer flags: `backup/install.sh status`, `--dry-run`, `--no-first-run
 
 ## Inside the app
 
-- **Overview** — Live backup progress, latest snapshot freshness, recovery test status, and a 30- or 90-day health calendar.
-- **Activity** — Filterable run history with one-click fixes for common errors, full log excerpts, and redacted details for sharing.
-- **Storage** — Instant repository size from cached daily stats, 30-day growth forecasts, cost estimates, and per-folder upload attribution.
-- **Snapshots & Restore** — Browse any point in time, search across snapshots, Quick Look files, queue multi-item restores, or check file history directly from Finder.
-- **Coverage** — Pair your folder tree with a searchable exclusions inspector to see what is verified, pending, or skipped—and drop any file to test it against the latest snapshot.
-- **Schedule** — Live background job status, script health, retention summary, config mirror status, logs, and an optional on-demand local archive.
-- **Security** — Clear verification badges for Full Disk Access, FileVault, Keychain, notifications, and key scope, plus repeatable SHA-256 recovery drills.
-- **Settings** — Every app and backup setting on one page: login behavior, alerts, external check-ins, storage, folders, skip rules, schedule, compaction, and monthly checks.
+The menu bar shows backup status at all times. The main window covers everything else:
+
+| Section | What it's for |
+| --- | --- |
+| Overview | See at a glance whether backups are healthy, with a 30- or 90-day calendar |
+| Activity | Review each run, see what went wrong, and jump to where you can fix it |
+| Storage | Track how large the repository is, how fast it grows, and why |
+| Snapshots | Compare snapshots and restore any changed or deleted file from them |
+| Restore | Browse or search past snapshots and restore files into a new folder |
+| Coverage | Check which folders are backed up, which are skipped, and by which rule |
+| Schedule | Confirm the background jobs are installed and running, and read their logs |
+| Security | See what has actually been verified, and run byte-for-byte recovery drills |
+| Settings | Change folders, skip rules, schedule, retention, and alerts in one place |
 
 ### Setup and menu bar
 
@@ -209,7 +211,7 @@ scripts/build-app.sh      # build, sign ("Backup Monitor Local Signing" if prese
 make dmg                  # release app and drag-to-Applications DMG in dist/ (see docs/releasing.md)
 ```
 
-All automated tests run in isolated temporary directories with synthetic fixtures and throwaway local restic repositories—never writing real settings, loading real jobs, or touching live cloud storage. See [docs/releasing.md](docs/releasing.md) for Developer ID signing and notarization.
+All automated tests run in isolated temporary directories with synthetic fixtures and throwaway local restic repositories. They never write real settings, load real jobs, or touch live cloud storage. See [docs/releasing.md](docs/releasing.md) for Developer ID signing and notarization.
 
 ## Trademarks
 
