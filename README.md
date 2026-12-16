@@ -11,9 +11,9 @@
 
 <p align="center">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="License: MIT"></a>
-  <img src="https://img.shields.io/badge/Swift-6-F05138.svg" alt="Swift 6">
-  <img src="https://img.shields.io/badge/macOS-15%2B-000000.svg" alt="macOS 15+">
-  <img src="https://img.shields.io/badge/restic-0.19%2B-2F6EB5.svg" alt="restic 0.19+">
+  <a href="Package.swift"><img src="https://img.shields.io/badge/Swift-6-F05138.svg" alt="Swift 6"></a>
+  <a href="Package.swift"><img src="https://img.shields.io/badge/macOS-15%2B-000000.svg" alt="macOS 15+"></a>
+  <a href="https://restic.net/"><img src="https://img.shields.io/badge/restic-0.19%2B-2F6EB5.svg" alt="restic 0.19+"></a>
 </p>
 
 Choose which folders to protect and how often to back them up. Restic Pilot uses
@@ -158,7 +158,7 @@ Run this command from a clone to install the [backup tools and scheduled jobs](b
 make install
 ```
 
-`make install` calls `backup/install.sh`, which you can also run directly.
+`make install` calls [`backup/install.sh`](backup/install.sh), which you can also run directly.
 
 The first run creates `~/.config/backup-monitor/` from the examples in `backup/examples/` and
 stops. Fill in `config` (at least `RESTIC_REPOSITORY` and `RESTIC_HOST`), store the secrets in
@@ -209,7 +209,7 @@ each run, and Security reads the B2 key to ask Backblaze what it may do.
 ## Architecture
 
 - **Backup scripts:** `backup/bin/restic-data*` in this repository (including the optional on-demand `restic-data-secondary` local archive runner), installed to `~/.local/bin` (described in Schedule)
-- **Settings:** `~/.config/backup-monitor/config`, read by every script (through `restic-data-config`) and by the app. It holds the repository, host name, restic path, Keychain item names, schedule (`BACKUP_INTERVAL_MINUTES`, rendered into the backup job's plist), retention (`KEEP_HOURLY`, `KEEP_DAILY`), compaction interval (`PRUNE_INTERVAL_DAYS`, default `7` days), monthly checks (`CHECK_SUBSET`), watchdog limit and config mirror. `backup/examples/config` documents every key. Setup and Edit Settings change only the lines they own and keep the rest, comments included. Optional secondary local archive settings live separately in `~/.config/backup-monitor/secondary-config`
+- **Settings:** `~/.config/backup-monitor/config`, read by every script (through `restic-data-config`) and by the app. It holds the repository, host name, restic path, Keychain item names, schedule (`BACKUP_INTERVAL_MINUTES`, rendered into the backup job's plist), retention (`KEEP_HOURLY`, `KEEP_DAILY`), compaction interval (`PRUNE_INTERVAL_DAYS`, default `7` days), monthly checks (`CHECK_SUBSET`), watchdog limit and config mirror. [`backup/examples/config`](backup/examples/config) documents every key. Setup and Edit Settings change only the lines they own and keep the rest, comments included. Optional secondary local archive settings live separately in `~/.config/backup-monitor/secondary-config`
 - **Config mirror:** Optional (`MIRROR_DIR`). `restic-data-configs` copies the hidden files listed in `~/.config/backup-monitor/mirror-rules` into `MIRROR_DIR/home`, dropping the leading dot of each top-level name (`~/.zshrc` is `home/zshrc`). It stages independent copies (avoiding hard-link `ctime` churn on originals), guards the destination with a `.restic-pilot-mirror` marker before `rsync --delete`, never touches `MIRROR_KEEP`, and refreshes `Brewfile` only when missing, older than 24 hours, or when Homebrew's Cellar/Caskroom changes
 - **Restore test & DR drills:** `restic-data-restore-test` restores a random sample each month and compares each file with the original, byte for byte. [How the sample is chosen](#scheduled-jobs). Security also offers repeatable on-demand **Disaster Recovery Drills** (SHA-256 byte-for-byte comparison on sampled or chosen files, recorded under `~/Library/Application Support/Backup Monitor/drills/<scope>.json`)
 - **Folders backed up:** `~/.config/backup-monitor/backup-paths`, read by the backup script and by Coverage: folders relative to home, or `.` for the whole home folder. Backups use `--group-by host`, so a changed list still finds the previous snapshot and skips unchanged files
@@ -243,7 +243,7 @@ in excluded folders, especially `~/Library/Containers`.
 - **Login files:** files tied to this Mac.
 
 Folders marked with `CACHEDIR.TAG` are skipped too (`--exclude-caches`), along with the restic
-patterns in `~/.config/backup-monitor/excludes` (`backup/examples/excludes` is a starting
+patterns in `~/.config/backup-monitor/excludes` ([`backup/examples/excludes`](backup/examples/excludes) is a starting
 point). Coverage reads them the way restic does (`$HOME`, `**`, later `!` lines put things
 back) and shows the `# Skipped: <reason>` comment above each block. Rebuildable names such as
 `node_modules` and `.venv` never apply inside `~/Applications` or `~/.vscode/extensions`, where
