@@ -69,17 +69,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
 
     func configure(model: BackupModel) {
         self.model = model
-        if didFinishLaunching && menuBar == nil && SnapshotRunner.outputDirectory == nil {
-            menuBar = MenuBarController(model: model)
+        if didFinishLaunching && SnapshotRunner.outputDirectory == nil { installMenuBar() }
+    }
+
+    private func installMenuBar() {
+        guard let model, menuBar == nil else { return }
+        menuBar = MenuBarController(model: model)
+        // Launch Services can deliver the URL before this observer exists.
+        if FinderService.shared.requestedPath != nil {
+            DispatchQueue.main.async { NotificationCenter.default.post(name: .openMainWindow, object: nil) }
         }
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         didFinishLaunching = true
         guard SnapshotRunner.outputDirectory == nil else { return }
-        if let model, menuBar == nil {
-            menuBar = MenuBarController(model: model)
-        }
+        NSApp.servicesProvider = FinderService.shared
+        installMenuBar()
         let center = UNUserNotificationCenter.current()
         center.delegate = self
         center.requestAuthorization(options: [.alert, .sound]) { granted, error in
@@ -119,7 +125,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
     }
 
     func application(_ application: NSApplication, open urls: [URL]) {
-        for payload in urls.compactMap(NotificationPayload.parse) { Self.post(payload) }
+        for url in urls {
+            if let payload = NotificationPayload.parse(url) {
+                Self.post(payload)
+            } else if let path = FinderService.parseHistoryURL(url), SnapshotRunner.outputDirectory == nil {
+                FinderService.shared.openHistory(forPath: path)
+            }
+        }
     }
 
     private static func post(_ payload: NotificationPayload) {

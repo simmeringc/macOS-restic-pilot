@@ -14,6 +14,18 @@
   <key>LSUIElement</key><true/>
   <key>NSHighResolutionCapable</key><true/>
   <key>NSUserNotificationAlertStyle</key><string>alert</string>
+  <key>NSServices</key>
+  <array>
+    <dict>
+      <key>NSMenuItem</key>
+      <dict><key>default</key><string>Show Backup History in Restic Pilot</string></dict>
+      <key>NSMessage</key><string>showBackupHistory</string>
+      <key>NSPortName</key><string>Restic Pilot</string>
+      <key>NSSendTypes</key>
+      <array><string>public.file-url</string><string>NSFilenamesPboardType</string></array>
+      <key>NSSendFileTypes</key><array><string>public.item</string></array>
+    </dict>
+  </array>
   <key>CFBundleURLTypes</key>
   <array>
     <dict>
