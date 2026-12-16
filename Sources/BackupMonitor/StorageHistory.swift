@@ -3,14 +3,13 @@ import SwiftUI
 
 /// Storage over time, built to stay readable over years.
 ///
-/// Uploads come from status.log (kept forever) merged with snapshot summaries (kept 90 days), so
+/// Uploads come from status.log (kept forever) merged with retained snapshot summaries, so
 /// history survives snapshot pruning. Repository size comes from the daily "repository size" line,
 /// plus the current size. Bars are grouped by day, week or month to fit the chosen range.
 struct StorageHistory: View {
     @Environment(BackupModel.self) private var model
     @State private var range: Range
-    @State private var hovered: Date?
-    @State private var cache = UploadCache()
+    @State private var cache = ChartCache()
 
     init(range: Range = .quarter) { _range = State(initialValue: range) }
 
@@ -30,6 +29,10 @@ struct StorageHistory: View {
     struct Point: Identifiable, Equatable { let date: Date; let bytes: Int64; let count: Int; var id: Date { date } }
 
     var body: some View {
+        let config = Paths.config
+        let data = cache.data(runs: model.runs, snapshots: model.inventory, host: config.host, range: range,
+                              current: model.stats?.totalSize, measuredAt: model.statsMeasuredAt, source: model.statsSource,
+                              now: model.refreshedAt ?? .now)
         VStack(alignment: .leading, spacing: 16) {
             HStack {
                 Text("History").font(.headline)
@@ -40,75 +43,113 @@ struct StorageHistory: View {
                 .pickerStyle(.segmented)
                 .fixedSize()
             }
-            uploadsChart
-            sizeChart
+            HistoryCharts(data: data, isBackblaze: config.isBackblaze).id(range)
         }
     }
 
-    // MARK: Data
-
-    private var cutoff: Date? { range.days.flatMap { Calendar.current.date(byAdding: .day, value: -$0, to: .now) } }
-
-    /// Both charts span the whole range, so one day of history is one thin bar, not the full width.
-    private var xDomain: ClosedRange<Date> {
-        let end = Calendar.current.dateInterval(of: unit, for: .now)?.end ?? .now
-        let start = cutoff ?? firstUpload ?? .now
-        return bucket(start)...max(end, bucket(start).addingTimeInterval(86_400))
+    nonisolated static func sizeChartTitle(isBackblaze: Bool) -> String {
+        isBackblaze ? "Stored in B2" : "Stored in repository"
     }
 
-    private var unit: Calendar.Component { Self.unit(for: range, firstUpload: firstUpload) }
+    struct ChartData {
+        let unit: Calendar.Component
+        let uploadPoints: [Point]
+        let sizePoints: [Point]
+        let xDomain: ClosedRange<Date>
+        let dateTicks: [Date]
+        let logTicks: [Double]
+        let totalUploadedBytes: Int64
+        let sizeChange: Int64?
 
-    private var unitName: String {
-        switch unit {
-        case .day: "day"
-        case .weekOfYear: "week"
-        default: "month"
+        var unitName: String {
+            switch unit {
+            case .day: "day"
+            case .weekOfYear: "week"
+            default: "month"
+            }
         }
     }
 
-    private var uploads: [Upload] {
-        cache.update(runs: model.runs, snapshots: model.inventory.filter { $0.hostname == Paths.config.host })
-        return cache.uploads
-    }
-
-    private var firstUpload: Date? {
-        cache.update(runs: model.runs, snapshots: model.inventory.filter { $0.hostname == Paths.config.host })
-        return cache.first
-    }
-
-    private func bucket(_ date: Date) -> Date {
-        Calendar.current.dateInterval(of: unit, for: date)?.start ?? date
-    }
-
-    private var uploadPoints: [Point] { Self.points(uploads, unit: unit, since: cutoff) }
-
-    private var sizePoints: [Point] {
-        var points = model.runs.compactMap { run -> Point? in
-            guard run.kind == .size, let bytes = run.repositoryBytes else { return nil }
-            return Point(date: run.date, bytes: bytes, count: 1)
+    /// Keep the arrays themselves as copy-on-write keys. A rotated log can have exactly
+    /// the same count and first ID while its contents have changed.
+    @MainActor final class ChartCache {
+        private struct Key: Equatable {
+            let runs: [RunRecord]
+            let snapshots: [Snapshot]
+            let host: String
+            let range: Range
+            let current: Int64?
+            let measuredAt: Date?
+            let source: BackupModel.StatsSource?
+            let today: Date
+            let calendar: Calendar
         }
-        if let current = model.stats?.totalSize, let at = model.repositoryLoadedAt {
-            points.append(Point(date: at, bytes: current, count: 1))
+
+        private var cached: (Key, ChartData)?
+        private(set) var recomputations = 0
+
+        func data(runs: [RunRecord], snapshots: [Snapshot], host: String, range: Range,
+                  current: Int64?, measuredAt: Date?, source: BackupModel.StatsSource?,
+                  now: Date, calendar: Calendar = .current) -> ChartData {
+            let today = calendar.startOfDay(for: now)
+            let key = Key(runs: runs, snapshots: snapshots, host: host, range: range, current: current,
+                          measuredAt: measuredAt, source: source, today: today, calendar: calendar)
+            if let cached, cached.0 == key { return cached.1 }
+
+            let cutoff = range.days.flatMap { calendar.date(byAdding: .day, value: 1 - $0, to: today) }
+            let uploads = StorageHistory.uploads(runs: runs, snapshots: snapshots.filter { $0.hostname == host })
+            var sizes: [Date: Int64] = [:]
+            for run in runs where run.kind == .size && run.date >= (cutoff ?? .distantPast) {
+                if let bytes = run.repositoryBytes, bytes >= 0 { sizes[run.date] = bytes }
+            }
+            if source != .statusLog, let current, current >= 0, let measuredAt, measuredAt >= (cutoff ?? .distantPast) {
+                sizes[measuredAt] = current
+            }
+            let sizePoints = sizes.map { Point(date: $0.key, bytes: $0.value, count: 1) }.sorted { $0.date < $1.date }
+            let first = min(uploads.lazy.map(\.time).min() ?? today, sizePoints.first?.date ?? today)
+            let unit = StorageHistory.unit(for: range, firstUpload: first, now: today)
+            let points = StorageHistory.points(uploads, unit: unit, since: cutoff, calendar: calendar)
+            let start = calendar.dateInterval(of: unit, for: cutoff ?? first)?.start ?? first
+            let end = calendar.dateInterval(of: unit, for: today)?.end ?? today.addingTimeInterval(86_400)
+            let domain = start...max(end, start)
+            let change = sizePoints.count > 1 ? sizePoints[sizePoints.count - 1].bytes - sizePoints[0].bytes : nil
+            let data = ChartData(unit: unit, uploadPoints: points, sizePoints: sizePoints, xDomain: domain,
+                                 dateTicks: dateTicks(domain, calendar: calendar), logTicks: logTicks(points.map(\.bytes)),
+                                 totalUploadedBytes: points.reduce(0) { $0 + min(Int64.max - $0, $1.bytes) },
+                                 sizeChange: change)
+            cached = (key, data)
+            recomputations += 1
+            return data
         }
-        let since = cutoff
-        return points.filter { point in since.map { point.date >= $0 } ?? true }.sorted { $0.date < $1.date }
+    }
+}
+
+/// Hover is local to this child. Moving the pointer never reads the model or rebuilds the data.
+private struct HistoryCharts: View {
+    let data: StorageHistory.ChartData
+    let isBackblaze: Bool
+    @State private var hovered: Date?
+
+    var body: some View {
+        uploadsChart
+        sizeChart
     }
 
     // MARK: Charts
 
     private var uploadsChart: some View {
-        let points = uploadPoints
-        let hoveredPoint = hovered.flatMap { h in points.first { $0.date == bucket(h) } }
+        let points = data.uploadPoints
+        let hoveredPoint = hovered.flatMap { h in points.first { $0.date == h } }
         return GroupBox {
             VStack(alignment: .leading, spacing: 10) {
                 HStack(alignment: .firstTextBaseline) {
-                    Text("Uploaded per \(unitName)").font(.subheadline.weight(.semibold))
+                    Text("Uploaded per \(data.unitName)").font(.subheadline.weight(.semibold))
                     Spacer()
                     if let point = hoveredPoint {
                         Text("\(label(point.date)) · \(Format.bytes(point.bytes)) in \(point.count) backup\(point.count == 1 ? "" : "s")")
                             .font(.callout).monospacedDigit().foregroundStyle(.secondary)
                     } else {
-                        Text("Total \(Format.bytes(points.reduce(0) { $0 + $1.bytes }))")
+                        Text("Total \(Format.bytes(data.totalUploadedBytes))")
                             .font(.callout).monospacedDigit().foregroundStyle(.secondary)
                     }
                 }
@@ -116,19 +157,23 @@ struct StorageHistory: View {
                     empty("No backups in this range.")
                 } else {
                     Chart(points) { point in
-                        BarMark(x: .value("Date", point.date, unit: unit),
+                        BarMark(x: .value("Date", point.date, unit: data.unit),
                                 y: .value("Uploaded", Double(max(point.bytes, 1))))
                             .foregroundStyle(hoveredPoint == nil || hoveredPoint?.date == point.date
                                              ? Color.accentColor : Color.accentColor.opacity(0.35))
                     }
                     .chartYScale(type: .symmetricLog)
                     .chartYAxis {
-                        AxisMarks(position: .trailing, values: logTicks(points.map(\.bytes))) { value in
+                        AxisMarks(position: .trailing, values: data.logTicks) { value in
                             AxisGridLine().foregroundStyle(.quaternary)
-                            AxisValueLabel { if let bytes = value.as(Double.self) { Text(bytes == 0 ? "0" : Format.bytes(Int64(bytes))) } }
+                            AxisValueLabel(anchor: .leading) {
+                                if let bytes = value.as(Double.self) {
+                                    Text(bytes == 0 ? "0" : Format.bytes(Int64(exactly: bytes.rounded()) ?? .max))
+                                }
+                            }
                         }
                     }
-                    .chartXScale(domain: xDomain)
+                    .chartXScale(domain: data.xDomain)
                     .chartXAxis { dateAxis }
                     .chartOverlay { proxy in hoverLayer(proxy) }
                     .frame(height: 170)
@@ -141,14 +186,13 @@ struct StorageHistory: View {
     }
 
     private var sizeChart: some View {
-        let points = sizePoints
+        let points = data.sizePoints
         return GroupBox {
             VStack(alignment: .leading, spacing: 10) {
                 HStack(alignment: .firstTextBaseline) {
-                    Text("Stored in B2").font(.subheadline.weight(.semibold))
+                    Text(StorageHistory.sizeChartTitle(isBackblaze: isBackblaze)).font(.subheadline.weight(.semibold))
                     Spacer()
-                    if let first = points.first, let last = points.last, points.count > 1 {
-                        let change = last.bytes - first.bytes
+                    if let change = data.sizeChange {
                         Text("\(change >= 0 ? "+" : "−")\(Format.bytes(abs(change))) in this range")
                             .font(.callout).monospacedDigit().foregroundStyle(.secondary)
                     }
@@ -167,10 +211,14 @@ struct StorageHistory: View {
                     .chartYAxis {
                         AxisMarks(position: .trailing, values: .automatic(desiredCount: 4)) { value in
                             AxisGridLine().foregroundStyle(.quaternary)
-                            AxisValueLabel { if let bytes = value.as(Double.self) { Text(bytes == 0 ? "0" : Format.bytes(Int64(bytes))) } }
+                            AxisValueLabel(anchor: .leading) {
+                                if let bytes = value.as(Double.self) {
+                                    Text(bytes == 0 ? "0" : Format.bytes(Int64(exactly: bytes.rounded()) ?? .max))
+                                }
+                            }
                         }
                     }
-                    .chartXScale(domain: xDomain)
+                    .chartXScale(domain: data.xDomain)
                     .chartXAxis { dateAxis }
                     .frame(height: 140)
                 }
@@ -182,56 +230,28 @@ struct StorageHistory: View {
     // MARK: Axes and hover
 
     private var dateAxis: some AxisContent {
-        AxisMarks(values: dateTicks) { value in
+        AxisMarks(values: data.dateTicks) { value in
             AxisGridLine().foregroundStyle(.quaternary)
-            AxisValueLabel {
+            AxisValueLabel(anchor: .top) {
                 if let date = value.as(Date.self) { Text(axisLabel(date)) }
             }
         }
     }
 
-    /// Weekly up to four months, every two months up to a year and a half, then every six months.
-    /// Ticks too close to the right edge are dropped: their labels would be clipped.
-    private var dateTicks: [Date] {
-        let calendar = Calendar.current
-        let domain = xDomain
-        let span = domain.upperBound.timeIntervalSince(domain.lowerBound)
-        let days = span / 86_400
-        let (component, step): (Calendar.Component, Int) = days <= 120 ? (.weekOfYear, 1) : days <= 540 ? (.month, 2) : (.month, 6)
-        var tick = calendar.dateInterval(of: component == .weekOfYear ? .weekOfYear : .year, for: domain.lowerBound)?.start
-            ?? domain.lowerBound
-        var ticks: [Date] = []
-        while tick <= domain.upperBound {
-            if tick >= domain.lowerBound, domain.upperBound.timeIntervalSince(tick) > span * 0.1 { ticks.append(tick) }
-            guard let next = calendar.date(byAdding: component, value: step, to: tick) else { break }
-            tick = next
-        }
-        return ticks
-    }
-
     /// Short labels sized to the span: "Sep 14" up to four months, then "Sep", with January shown as the year.
     private func axisLabel(_ date: Date) -> String {
-        let days = xDomain.upperBound.timeIntervalSince(xDomain.lowerBound) / 86_400
+        let days = data.xDomain.upperBound.timeIntervalSince(data.xDomain.lowerBound) / 86_400
         if days <= 120 { return date.formatted(.dateTime.month(.abbreviated).day()) }
         let month = Calendar.current.component(.month, from: date)
         return month == 1 ? date.formatted(.dateTime.year()) : date.formatted(.dateTime.month(.abbreviated))
     }
 
     private func label(_ date: Date) -> String {
-        switch unit {
+        switch data.unit {
         case .day: date.formatted(.dateTime.month(.abbreviated).day())
         case .weekOfYear: "Week of " + date.formatted(.dateTime.month(.abbreviated).day())
         default: date.formatted(.dateTime.month(.abbreviated).year(.twoDigits))
         }
-    }
-
-    /// Powers of 1000 spanning the data, so log-scale labels read 1 KB, 1 MB, 1 GB, 1 TB.
-    private func logTicks(_ values: [Int64]) -> [Double] {
-        guard let maxValue = values.max(), maxValue > 0 else { return [1] }
-        var ticks: [Double] = []
-        var tick: Double = 1000
-        while tick <= Double(maxValue) * 1000 { ticks.append(tick); tick *= 1000 }
-        return ticks
     }
 
     private func hoverLayer(_ proxy: ChartProxy) -> some View {
@@ -242,7 +262,7 @@ struct StorageHistory: View {
                     case .active(let location):
                         guard let plot = proxy.plotFrame,
                               let date: Date = proxy.value(atX: location.x - geometry[plot].origin.x) else { return }
-                        hovered = date
+                        hovered = Calendar.current.dateInterval(of: data.unit, for: date)?.start
                     case .ended:
                         hovered = nil
                     }
@@ -260,6 +280,34 @@ struct Upload: Equatable { let time: Date; let bytes: Int64 }
 // MARK: - Grouping (pure, so it can be tested)
 
 extension StorageHistory {
+    /// Limit short ranges to about six labels so adjacent dates fit the compact window.
+    /// Ticks too close to the right edge are dropped: their labels would be clipped.
+    private static func dateTicks(_ domain: ClosedRange<Date>, calendar: Calendar) -> [Date] {
+        let span = domain.upperBound.timeIntervalSince(domain.lowerBound)
+        let days = span / 86_400
+        let (component, step): (Calendar.Component, Int) = days <= 120
+            ? (.weekOfYear, days <= 45 ? 1 : 2)
+            : days <= 540 ? (.month, 2) : (.month, 6)
+        var tick = calendar.dateInterval(of: component == .weekOfYear ? .weekOfYear : .year, for: domain.lowerBound)?.start
+            ?? domain.lowerBound
+        var ticks: [Date] = []
+        while tick <= domain.upperBound {
+            if tick >= domain.lowerBound, domain.upperBound.timeIntervalSince(tick) > span * 0.1 { ticks.append(tick) }
+            guard let next = calendar.date(byAdding: component, value: step, to: tick) else { break }
+            tick = next
+        }
+        return ticks
+    }
+
+    /// Powers of 1000 spanning the data, so log-scale labels read 1 KB, 1 MB, 1 GB, 1 TB.
+    private static func logTicks(_ values: [Int64]) -> [Double] {
+        guard let maxValue = values.max(), maxValue > 0 else { return [1] }
+        var ticks: [Double] = []
+        var tick: Double = 1000
+        while tick < Double(Int64.max), tick <= Double(maxValue) * 1000 { ticks.append(tick); tick *= 1000 }
+        return ticks
+    }
+
     /// Day for 30/90 days; week for a year; for "All", day, week or month by how much history exists.
     nonisolated static func unit(for range: Range, firstUpload: Date?, now: Date = .now) -> Calendar.Component {
         switch range {
@@ -276,7 +324,7 @@ extension StorageHistory {
                                    calendar: Calendar = .current) -> [Point] {
         let filtered = uploads.filter { upload in since.map { upload.time >= $0 } ?? true }
         return Dictionary(grouping: filtered) { calendar.dateInterval(of: unit, for: $0.time)?.start ?? $0.time }
-            .map { Point(date: $0.key, bytes: $0.value.reduce(0) { $0 + $1.bytes }, count: $0.value.count) }
+            .map { Point(date: $0.key, bytes: $0.value.reduce(0) { $0 + min(Int64.max - $0, max(0, $1.bytes)) }, count: $0.value.count) }
             .sorted { $0.date < $1.date }
     }
 
@@ -294,22 +342,5 @@ extension StorageHistory {
             if let summary = snapshot.summary { result.append(Upload(time: snapshot.time, bytes: summary.dataAddedPacked)) }
         }
         return result
-    }
-}
-
-/// Every backup's upload, once: status.log records, plus snapshots that predate them. Rebuilt
-/// only when the log or the snapshot list changes, since hovering redraws the chart many times a
-/// second and two years of history is about 36,000 records.
-@MainActor private final class UploadCache {
-    private var key = ""
-    private(set) var uploads: [Upload] = []
-    private(set) var first: Date?
-
-    func update(runs: [RunRecord], snapshots: [Snapshot]) {
-        let key = "\(runs.count)|\(runs.first?.id ?? "")|\(snapshots.count)|\(snapshots.first?.id ?? "")"
-        guard key != self.key else { return }
-        self.key = key
-        uploads = StorageHistory.uploads(runs: runs, snapshots: snapshots)
-        first = uploads.map(\.time).min()
     }
 }
