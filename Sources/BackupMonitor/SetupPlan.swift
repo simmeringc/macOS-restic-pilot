@@ -42,9 +42,19 @@ struct SetupAnswers: Equatable, Sendable {
     }
 
     enum Choice: String, CaseIterable, Identifiable, Sendable {
-        case create, connect
+        case create, connect, recover
         var id: String { rawValue }
-        var title: String { self == .create ? "Create a new repository" : "Connect to an existing repository" }
+        var title: String {
+            switch self {
+            case .create: "Create a new backup"
+            case .connect: "Connect to an existing repository"
+            case .recover: "Recover an existing Mac (read-only)"
+            }
+        }
+
+        var steps: [SetupStep] {
+            self == .recover ? [.welcome, .storage, .password, .mac, .finish] : SetupStep.allCases
+        }
     }
 
     var storage: Storage = .b2
@@ -73,6 +83,8 @@ struct SetupAnswers: Equatable, Sendable {
     var folders: [String] = []
     /// restic exclude patterns, one per line.
     var excludes: String
+    var fileProblems: [String] = []
+    var checkSubset = "5%"
     var intervalMinutes = 60
     var keepAllDays = 7
     var keepDailyDays = 90
@@ -140,9 +152,17 @@ struct SetupAnswers: Equatable, Sendable {
         }
     }
 
+    /// Edit Settings has its own monthly check field. Only the wizard should validate
+    /// the value here, or a stale invalid value could prevent edits in that sheet.
+    func setupProblems(for step: SetupStep, home: URL) -> [String] {
+        var list = problems(for: step, home: home)
+        if step == .schedule, let problem = Self.checkSubsetProblem(checkSubset) { list.append(problem) }
+        return list
+    }
+
     /// Every problem, for the last step.
     func allProblems(home: URL = Paths.home) -> [String] {
-        SetupStep.allCases.flatMap { problems(for: $0, home: home) }
+        choice.steps.flatMap { setupProblems(for: $0, home: home) } + (choice == .recover ? fileProblems : [])
     }
 
     private var storageProblems: [String] {
@@ -181,7 +201,7 @@ struct SetupAnswers: Equatable, Sendable {
         var problems: [String] = []
         if password.contains(where: \.isNewline) { problems.append("The password cannot contain a line break.") }
         if usesPasswordFile {
-            if choice != .connect || !password.isEmpty {
+            if choice == .create || !password.isEmpty {
                 problems.append("This repository uses a password file. Update the file before connecting.")
             }
         } else if choice == .create {
@@ -196,7 +216,7 @@ struct SetupAnswers: Equatable, Sendable {
 
     private var hostProblems: [String] {
         let name = host.trimmingCharacters(in: .whitespaces)
-        if name.isEmpty { return ["Enter a name for this Mac."] }
+        if name.isEmpty { return [choice == .recover ? "Enter the previous Mac’s host name." : "Enter a name for this Mac."] }
         if name.range(of: "^[A-Za-z0-9][A-Za-z0-9._-]*$", options: .regularExpression) == nil {
             return ["Use letters, digits, dots, hyphens and underscores, starting with a letter or digit."]
         }
@@ -204,9 +224,11 @@ struct SetupAnswers: Equatable, Sendable {
     }
 
     private func folderProblems(home: URL) -> [String] {
-        guard !wholeHome else { return [] }
-        if folders.isEmpty { return ["Add at least one folder, or back up the whole home folder."] }
-        var problems: [String] = []
+        guard fileProblems.isEmpty else { return fileProblems }
+        let invalid = ExcludeRules(text: excludes, home: home.path(percentEncoded: false)).unreadablePatterns
+        var problems = invalid.map { "Fix the invalid skip rule “\($0)”. Check brackets and backslashes." }
+        guard !wholeHome else { return problems }
+        if folders.isEmpty { problems.append("Add at least one folder, or back up the whole home folder.") }
         for folder in folders {
             if folder.hasPrefix("#") {
                 problems.append("~/\(folder) starts with # and would be treated as a comment. Choose a different folder.")
@@ -221,6 +243,17 @@ struct SetupAnswers: Equatable, Sendable {
             }
         }
         return problems
+    }
+
+    static func checkSubsetProblem(_ value: String) -> String? {
+        // Match decimal bounds exactly, without floating-point rounding or integer overflow.
+        if value.wholeMatch(of: /0*(0\.[1-9][0-9]*|[1-9][0-9]?(\.[0-9]+)?|100(\.0+)?)%/) != nil ||
+            value.wholeMatch(of: /0*[1-9][0-9]*[KMGT]?/) != nil { return nil }
+        if let fraction = value.wholeMatch(of: /0*([1-9][0-9]*)\/0*([1-9][0-9]*)/) {
+            let part = fraction.1, total = fraction.2
+            if part.count < total.count || (part.count == total.count && part <= total) { return nil }
+        }
+        return "Enter a monthly check of 0.1% to 100%, a positive fraction no greater than one (1/10), or a positive size (500M)."
     }
 
     private var scheduleProblems: [String] {
@@ -248,11 +281,17 @@ struct SetupAnswers: Equatable, Sendable {
             ("RESTIC_HOST", host.trimmingCharacters(in: .whitespaces)),
             ("RESTIC_BIN", resticBinary),
             ("PASSWORD_MANAGER", passwordManager.trimmingCharacters(in: .whitespaces)),
-            ("BACKUP_INTERVAL_MINUTES", "\(intervalMinutes)"),
-            ("KEEP_HOURLY", hourlyRetention),
-            ("KEEP_DAILY", dailyRetention),
-            ("WATCHDOG_HOURS", "\(watchdogHours)"),
         ]
+        if choice != .recover {
+            values += [
+                ("BACKUP_INTERVAL_MINUTES", "\(intervalMinutes)"),
+                ("KEEP_HOURLY", hourlyRetention),
+                ("KEEP_DAILY", dailyRetention),
+                ("WATCHDOG_HOURS", "\(watchdogHours)"),
+                ("CHECK_SUBSET", checkSubset.contains("%") || checkSubset.contains("/")
+                    ? checkSubset : String(checkSubset.drop(while: { $0 == "0" }))),
+            ]
+        }
         if let passwordFile { values.append(("RESTIC_PASSWORD_FILE", passwordFile)) }
         return values
     }
@@ -271,7 +310,7 @@ struct SetupAnswers: Equatable, Sendable {
     static func from(config: BackupConfig, paths: String?, excludes: String?) -> SetupAnswers {
         var answers = SetupAnswers(host: config.host, excludes: excludes ?? "")
         let repo = config.repository
-        if repo.hasPrefix("s3:"), repo.contains("backblazeb2.com") {
+        if repo.hasPrefix("s3:"), config.isBackblaze, !repo.contains("://") {
             let parts = repo.dropFirst(3).split(separator: "/", maxSplits: 2).map(String.init)
             answers.storage = .b2
             answers.endpoint = parts.first ?? ""
@@ -292,6 +331,7 @@ struct SetupAnswers: Equatable, Sendable {
         answers.wholeHome = lines == ["."]
         answers.folders = answers.wholeHome ? [] : lines
         answers.intervalMinutes = config.backupIntervalMinutes
+        answers.checkSubset = config.checkSubset
         answers.keepAllDays = days(config.keepHourly) ?? 7
         answers.keepDailyDays = days(config.keepDaily) ?? 90
         answers.originalHourly = config.keepHourly
@@ -321,6 +361,32 @@ struct SetupAnswers: Equatable, Sendable {
         var generator = SystemRandomNumberGenerator()
         return (0..<5).map { _ in String((0..<5).map { _ in alphabet.randomElement(using: &generator)! }) }
             .joined(separator: "-")
+    }
+}
+
+/// Only a missing directory entry permits defaults. A broken link, a non-file or invalid
+/// UTF-8 must never widen a backup or discard skip rules when setup is run again.
+struct SetupFolderFiles {
+    let paths: String?
+    let excludes: String?
+    let problems: [String]
+
+    init(directory: URL) {
+        var errors: [String] = []
+        func read(_ name: String) -> String? {
+            let url = directory.appending(path: name)
+            var info = stat()
+            if lstat(url.path, &info) != 0 && errno == ENOENT { return nil }
+            guard BackupConfig.excludesState(at: url) == .readable,
+                  let text = try? String(contentsOf: url, encoding: .utf8) else {
+                errors.append("Setup can’t read \(name). Repair the file or its permissions and reopen setup.")
+                return nil
+            }
+            return text
+        }
+        paths = read("backup-paths")
+        excludes = read("excludes")
+        problems = errors
     }
 }
 

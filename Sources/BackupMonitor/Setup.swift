@@ -38,7 +38,13 @@ enum Setup {
         var summary: Summary = .unknown
         var version = "unknown"
         var installedVersion = "none"
+        var recoveryOnly = false
         var reloadPending: Bool { items.contains { $0.kind == "job" && $0.state == "pending" } }
+        var unscheduled: Bool {
+            let jobs = items.filter { $0.kind == "job" }
+            return items.contains { $0.kind == "script" && $0.name == "restic-data" && $0.state != "missing" }
+                && jobs.count == 2 && jobs.allSatisfy { $0.state == "not-loaded" }
+        }
     }
 
     static let busyMessage = "Wait for the backup or restore to finish before changing settings."
@@ -75,13 +81,51 @@ enum Setup {
     static func status() async -> Report? {
         guard let installer else { return nil }
         let result = await Shell.run(installer.path(percentEncoded: false), ["status", "--porcelain"])
-        return parse(result.output)
+        var report = parse(result.output)
+        if let config = try? String(contentsOf: Paths.configFile, encoding: .utf8) {
+            report.recoveryOnly = recoveryOnly(config)
+        }
+        return report
     }
 
-    /// The caller holds SettingsLock through the installer, including any job reload.
-    static func install() async -> Shell.Result? {
+    static func recoveryOnly(_ config: String) -> Bool {
+        BackupConfig.parse(config, home: "")["RECOVERY_ONLY"] == "yes"
+    }
+
+    /// --no-load alone leaves RunAtLoad plists in LaunchAgents for the next login.
+    /// Stage the installer's output and expose only settings, scripts and its preservation
+    /// directory. launchd never sees a job until a separate scheduled setup completes.
+    static func runInstaller(_ installer: URL, arguments: [String], home: URL, recovery: Bool) async throws -> Shell.Result {
+        let homePath = home.path
+        let env = ["HOME": homePath, "BACKUP_MONITOR_CONFIG_DIR": ""]
+        let path = installer.path(percentEncoded: false)
+        guard recovery else { return await Shell.run(path, arguments, environment: env) }
+        let fm = FileManager.default
+        let stage = fm.temporaryDirectory.appending(path: "recovery-\(UUID().uuidString)")
+        try fm.createDirectory(at: stage, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        defer { try? fm.removeItem(at: stage) }
+        let target = stage.appending(path: String(homePath.dropFirst()))
+        for folder in [".config/backup-monitor", ".local/bin", "Library/Application Support/Backup Monitor"] {
+            let link = target.appending(path: folder)
+            let destination = home.appending(path: folder)
+            try fm.createDirectory(at: destination, withIntermediateDirectories: true)
+            try fm.createDirectory(at: link.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try fm.createSymbolicLink(at: link, withDestinationURL: destination)
+        }
+        return await Shell.run(path, arguments + ["--destdir", stage.path], environment: env)
+    }
+
+    /// Edit Settings and repair must preserve recovery mode, even outside the wizard.
+    static func install(toolsOnly: Bool = false) async -> Shell.Result? {
         guard let installer else { return nil }
-        return await Shell.run(installer.path(percentEncoded: false), ["install"])
+        do {
+            let config = try String(contentsOf: Paths.configFile, encoding: .utf8)
+            let recovery = toolsOnly || recoveryOnly(config)
+            return try await runInstaller(installer, arguments: recovery ? ["install", "--no-load"] : ["install"],
+                                          home: Paths.home, recovery: recovery)
+        } catch {
+            return Shell.Result(status: -1, output: "", errorOutput: error.localizedDescription)
+        }
     }
 }
 
@@ -94,6 +138,7 @@ struct SetupSection: View {
     @State private var output: String?
     @State private var showOutput = false
     @State private var editing = false
+    @State private var confirmScheduling = false
     @State private var failure: String?
 
     var body: some View {
@@ -103,13 +148,16 @@ struct SetupSection: View {
                     .foregroundStyle(.secondary)
             } else if let report {
                 LabeledContent("Scripts and jobs") {
-                    if report.reloadPending {
+                    if report.unscheduled {
+                        Label(report.recoveryOnly ? "Recovery only · Backups and cleanup are off" : "Scheduled jobs are not loaded",
+                              systemImage: "pause.circle")
+                    } else if report.reloadPending {
                         Label("Schedule update pending", systemImage: "clock").foregroundStyle(.orange)
                     } else {
                         summaryLabel(report.summary)
                     }
                 }
-                ForEach(report.items.filter(\.needsAttention)) { item in
+                ForEach(report.items.filter { $0.needsAttention && !(report.recoveryOnly && report.unscheduled && ["job", "plist"].contains($0.kind)) }) { item in
                     LabeledContent {
                         Text(item.stateText).foregroundStyle(.orange)
                     } label: {
@@ -123,6 +171,11 @@ struct SetupSection: View {
                     Group {
                         if report.summary == .needsConfig {
                             Button("Set Up…") { model.setupActive = true }
+                        } else if report.unscheduled {
+                            Button("Enable Scheduled Backups…") { confirmScheduling = true }
+                            if report.recoveryOnly {
+                                Button("Repair Tools") { Task { await install(toolsOnly: true) } }
+                            }
                         } else {
                             Button("Edit Settings…") { editing = true }.disabled(!Paths.config.found)
                             Button(actionTitle(report.summary)) { Task { await install() } }
@@ -157,19 +210,26 @@ struct SetupSection: View {
         } header: {
             Text("Setup")
         } footer: {
-            Text("Edit Settings changes what is backed up, the schedule and the history kept. Run Setup Again moves to other storage or a new password, testing the connection first. Install, Update and Repair put the backup scripts in ~/.local/bin and the two launchd jobs in ~/Library/LaunchAgents; they change only what differs from this version of the app and never overwrite your settings. To remove it all, run install.sh uninstall from the app's Resources/backup folder.")
+            Text(report?.unscheduled == true
+                 ? "After recovery, choose Enable Scheduled Backups and connect to the existing repository. Review the folders and retention periods before starting backups and automatic cleanup."
+                 : "Edit Settings changes folders, timing and retention. Run Setup Again tests storage and credentials without rotating the repository password. Install, Update and Repair install scripts and load scheduled jobs. To remove them, run install.sh uninstall from the app’s Resources/backup folder.")
                 .font(.caption).foregroundStyle(.secondary)
                 .multilineTextAlignment(.leading)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .fixedSize(horizontal: false, vertical: true)
         }
         .task { report = await Setup.status() }
+        .confirmationDialog("Ready to enable backups and cleanup?", isPresented: $confirmScheduling) {
+            Button("Review Backup Settings") { model.setupActive = true }
+        } message: {
+            Text("Finish restoring first. Choose Connect in setup, then review the Mac name, folders and retention. Set Up starts scheduled backups and can remove older snapshots.")
+        }
         .sheet(isPresented: $editing, onDismiss: { failure = nil; Task { report = await Setup.status() } }) {
             SettingsEditor().environment(model)
         }
     }
 
-    private func install() async {
+    private func install(toolsOnly: Bool = false) async {
         guard !running, !model.settingsBusy else { return }
         running = true
         defer { running = false }
@@ -178,7 +238,7 @@ struct SetupSection: View {
         do {
             let lock = try SettingsLock.acquire(home: Paths.home)
             defer { lock.release() }
-            guard let result = await Setup.install() else {
+            guard let result = await Setup.install(toolsOnly: toolsOnly) else {
                 failure = "The installer is missing. Reinstall Restic Pilot to update the jobs."
                 return
             }
