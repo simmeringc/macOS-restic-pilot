@@ -3,7 +3,8 @@ import SwiftUI
 struct CoverageCheck: View {
     @Environment(BackupModel.self) private var model
     let snapshot: Snapshot?
-    let rules: ExcludeRules
+    let evidence: CoverageEvidence
+    let checked: (String, Bool) -> Void
     @State private var note = ""
     @State private var found: SnapshotNode?
     @State private var request = UUID()
@@ -35,6 +36,7 @@ struct CoverageCheck: View {
                 }
             }
         }.padding(6).contentShape(Rectangle())
+        .onDisappear { request = UUID() }
         .dropDestination(for: URL.self) { urls, _ in
             guard let url = urls.first, url.isFileURL else { return false }
             check(url)
@@ -47,20 +49,25 @@ struct CoverageCheck: View {
         let id = UUID()
         request = id
         found = nil
-        let rule = rules.decidingRule(forPath: path).map { " · Excluded now by " + rules.rules[$0].pattern } ?? ""
-        guard let snapshot else { note = "Unverified. No snapshot available." + rule; return }
-        note = "Checking " + url.lastPathComponent + "…"
+        let name = url.lastPathComponent
+        guard let snapshot else {
+            note = "\(name) · Excluded or unverified. No confirmed snapshot for this Mac."
+            return
+        }
+        note = "Checking " + name + "…"
         Task {
             do {
                 let listing = try await Restic.list(snapshot, directory: (path as NSString).deletingLastPathComponent)
-                guard request == id else { return }
-                found = listing.children.first { $0.path == path }
-                let modified = try? url.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate
-                let newer = modified.map { $0 > snapshot.time } ?? false
-                let result = found == nil ? (newer ? "Pending" : "Missing at this path") : (newer ? "Present, newer changes pending" : "Verified present")
-                note = url.lastPathComponent + " · " + result + " in " + snapshot.shortID + rule
+                guard request == id, model.repoError == nil, model.localSnapshot?.id == snapshot.id else { return }
+                found = listing.children.first { ExcludeRules.highlightKey($0.path) == path }
+                let present = found != nil
+                let status = evidence.check(url, confirmed: present)
+                let presence = present ? "Present in" : "No match in"
+                let detail = status.detail.map { " · " + $0 } ?? ""
+                note = "\(name) · \(status.coverage.tag ?? "Excluded or unverified")\(detail) · \(presence) snapshot \(snapshot.shortID)."
+                checked(path, present)
             } catch {
-                if request == id { note = "Unverified. " + error.localizedDescription + rule }
+                if request == id { note = "\(name) · Excluded or unverified. " + error.localizedDescription }
             }
         }
     }

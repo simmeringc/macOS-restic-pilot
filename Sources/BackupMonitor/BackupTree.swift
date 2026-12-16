@@ -1,169 +1,211 @@
 import SwiftUI
 
-/// The home folder as a tree, each item marked with how (or whether) it is backed up.
-///
-/// Truth comes from four places: the shared folder list (`~/.config/backup-monitor/backup-paths`,
-/// also read by the backup script) says what *should* be backed up, the latest snapshot's
-/// paths say what *is*, the excludes file says what the backup skips, and the config mirror
-/// folder, when it is on, holds the hidden files that were copied. A folder in the list but not yet in
-/// a snapshot is "waiting". A "." line in the list is the whole home folder: then every item is
-/// included directly unless the excludes file skips it.
-/// Every real folder can be expanded; its contents are read from disk when it is opened.
-struct BackupTreeNode: Identifiable, Hashable, Sendable {
-    enum Coverage: Sendable { case backedUp, waiting, partial, mirrored, notBackedUp, excluded, home }
+/// Snapshot roots tell us what was requested. Only an exact listing proves a path was saved.
+struct CoverageEvidence: Sendable {
+    let roots: [String]
+    let snapshotPaths: Set<String>?
+    let snapshotTime: Date?
+    let verifiedPaths: Set<String>
+    var rules: ExcludeRules
+
+    init(configured: [String], home: URL, snapshotPaths: Set<String>?, snapshotTime: Date? = nil,
+         verifiedPaths: Set<String> = [], rules: ExcludeRules) {
+        roots = CoverageSettings.roots(configured, home: home).map { ExcludeRules.highlightKey($0.path) }
+        self.snapshotPaths = snapshotPaths.map { Set($0.map(ExcludeRules.highlightKey)) }
+        self.snapshotTime = snapshotTime
+        self.verifiedPaths = Set(verifiedPaths.map(ExcludeRules.highlightKey))
+        self.rules = rules
+    }
+
+    struct Assessment {
+        let coverage: BackupTreeNode.Coverage
+        let detail: String?
+        init(_ coverage: BackupTreeNode.Coverage, _ detail: String? = nil) {
+            self.coverage = coverage
+            self.detail = detail
+        }
+    }
+
+    /// Standalone checks must also inspect the ancestors that the outline visits on expansion.
+    func check(_ url: URL, confirmed: Bool) -> Assessment {
+        let path = ExcludeRules.highlightKey(url.path)
+        var parent = (path as NSString).deletingLastPathComponent
+        if let root = roots.first(where: { CoverageSettings.isWithin(path, root: $0) }) {
+            while CoverageSettings.isWithin(parent, root: root) {
+                if let reason = rules.reason(for: URL(filePath: parent, directoryHint: .isDirectory)) {
+                    return Assessment(.excluded, reason)
+                }
+                if parent == root { break }
+                parent = (parent as NSString).deletingLastPathComponent
+            }
+        }
+        let assessment = assess(url, confirmed: confirmed)
+        if assessment.coverage == .partial { return Assessment(.unverified, assessment.detail) }
+        return assessment
+    }
+
+    func assess(_ url: URL, confirmed: Bool = false, inheritedExclusion: String? = nil) -> Assessment {
+        let path = ExcludeRules.highlightKey(url.path)
+        var info = stat()
+        guard lstat(path, &info) == 0 else { return Assessment(.unverified, "Unreadable or no longer available") }
+        let directory = info.st_mode & S_IFMT == S_IFDIR
+        if info.st_mode & S_IFMT != S_IFLNK, access(path, directory ? R_OK | X_OK : R_OK) != 0 {
+            return Assessment(.unverified, "Unreadable (permission denied)")
+        }
+        guard roots.contains(where: { CoverageSettings.isWithin(path, root: $0) }) else {
+            if directory, roots.contains(where: { CoverageSettings.isWithin($0, root: path) }) {
+                return Assessment(.partial, "Only selected folders inside are included")
+            }
+            return Assessment(.notBackedUp, "Outside the selected folders")
+        }
+        if let problem = rules.problem { return Assessment(.unverified, problem) }
+        if let reason = inheritedExclusion ?? rules.reason(for: url, isDirectory: directory) {
+            return Assessment(.excluded, reason)
+        }
+        guard let snapshotPaths, !snapshotPaths.isEmpty || snapshotTime != nil else {
+            return Assessment(.unverified, "No confirmed snapshot for this Mac")
+        }
+        let modified = Date(timeIntervalSince1970: Double(info.st_mtimespec.tv_sec) + Double(info.st_mtimespec.tv_nsec) / 1e9)
+        if let snapshotTime, modified > snapshotTime { return Assessment(.pending, "Modified after the latest snapshot") }
+        if confirmed || verifiedPaths.contains(path) { return Assessment(.verified) }
+        guard snapshotPaths.contains(where: { CoverageSettings.isWithin(path, root: $0) }) else {
+            return Assessment(.pending, "Outside the latest snapshot’s folders")
+        }
+        return Assessment(.included)
+    }
+}
+
+struct BackupTreeNode: Identifiable, Sendable {
+    enum Coverage: Sendable {
+        case verified, included, pending, unverified
+        case partial, mirrored, notBackedUp, excluded, home
+
+        var tag: String? {
+            switch self {
+            case .verified: "Verified in snapshot"
+            case .included: "Included by settings"
+            case .pending: "Changes pending"
+            case .unverified, .notBackedUp, .excluded: "Excluded or unverified"
+            case .partial: "Has exclusions"
+            case .mirrored: "Via config mirror"
+            case .home: nil
+            }
+        }
+
+        var tint: Color {
+            switch self {
+            case .verified: .green
+            case .pending: .orange
+            case .included, .mirrored: .blue
+            case .home: .primary
+            default: .secondary
+            }
+        }
+
+        var folderSymbol: String {
+            switch self {
+            case .home: "house.fill"
+            case .notBackedUp, .excluded: "folder.badge.minus"
+            case .unverified: "questionmark.folder"
+            default: "folder.fill"
+            }
+        }
+    }
 
     let id: String
     let name: String
     var detail: String?
-    let coverage: Coverage
-    /// A real folder whose contents load when expanded.
+    var coverage: Coverage
     var url: URL?
-    /// Children known up front (virtual groupings like "Hidden files and folders").
     var fixedChildren: [BackupTreeNode]?
     var isFile = false
-    /// True when this node's coverage differs from its parent's: only these rows get a text tag.
     var changesFromParent = true
-    /// For a hidden item the config mirror copied: the same item inside the mirror. Its contents
-    /// are compared with it when the folder opens.
     var mirrorURL: URL?
-    /// A mixed group where every child's status is spelled out, not only where it changes.
-    var tagsEveryChild = false
-    /// For a folder that has exclusions because the excludes file skips some of its
-    /// contents: the coverage its other contents get (backed up or waiting).
+    /// A folder's own status, independent of any exclusions inside it.
     var inherits: Coverage?
-    /// ~/Library in a folder-list backup: only what the config mirror copies is covered.
-    var mirrorOnlyLibrary = false
+    private var evidence: CoverageEvidence? = nil
 
+    var state: Coverage { inherits ?? coverage }
+    var statusLabel: String? {
+        if state == .partial { return "Partially included" }
+        return state.tag
+    }
     var isExpandable: Bool { fixedChildren != nil || (url != nil && !isFile) }
+    var key: String? { url.map { ExcludeRules.highlightKey($0.path) } }
 
-    // MARK: Top level
+    nonisolated static var mirrorHome: URL? { Paths.configMirror?.appending(path: "home") }
 
     static func build(configured: [String], snapshotPaths: Set<String>?, home homeURL: URL = Paths.home,
                       mirror: URL? = mirrorHome, reserved: Set<String> = Paths.mirrorReserved,
-                      rules: ExcludeRules? = nil) -> BackupTreeNode {
-        var home = homeURL.path(percentEncoded: false)
-        if home.hasSuffix("/") { home.removeLast() }
-        let wholeHome = configured.contains(".")
-        let rules = rules ?? ExcludeRules.load(home: homeURL)
-        func status(of name: String) -> Coverage {
-            guard wholeHome || configured.contains(name) else { return .notBackedUp }
-            guard let snapshotPaths else { return .waiting }   // repository not read yet
-            return snapshotPaths.contains { path in
-                let root = ExcludeRules.highlightKey(path)
-                return root == ExcludeRules.highlightKey(home) || root == ExcludeRules.highlightKey("\(home)/\(name)")
-            } ? .backedUp : .waiting
-        }
-        /// An item of the whole-home backup: skipped, has exclusions inside, or backed up whole.
-        func direct(_ entry: Entry, id: String) -> BackupTreeNode {
-            let url = homeURL.appending(path: entry.name)
-            if let reason = rules.reason(for: url, isDirectory: entry.isDirectory) {
-                return BackupTreeNode(id: id, name: entry.name, detail: reason, coverage: .excluded, url: url, isFile: !entry.isDirectory)
-            }
-            let base = status(of: entry.name)
-            guard entry.isDirectory, rules.skipsSomethingInside(url) else {
-                return BackupTreeNode(id: id, name: entry.name, coverage: base, url: url, isFile: !entry.isDirectory)
-            }
-            var node = BackupTreeNode(id: id, name: entry.name, detail: partialDetail(base, rules.rulesInside(url)), coverage: .partial, url: url)
-            node.inherits = base
-            return node
-        }
-
-        var children: [BackupTreeNode] = entries(in: homeURL, includeHidden: false).map { entry in
-            let url = homeURL.appending(path: entry.name)
-            if entry.name == "Library", !wholeHome, mirror != nil {
-                var library = BackupTreeNode(id: "home/Library", name: entry.name, detail: "Fonts and launch agents are copied via the config mirror",
-                                             coverage: .partial, url: url)
-                library.mirrorOnlyLibrary = true
-                return library
-            }
-            return wholeHome ? direct(entry, id: "home/\(entry.name)")
-                : BackupTreeNode(id: "home/\(entry.name)", name: entry.name, coverage: status(of: entry.name),
-                                 url: url, isFile: !entry.isDirectory)
-        }
-        children.append(wholeHome ? directHiddenItems(in: homeURL, mirror: mirror, direct: direct)
-                                  : hiddenItems(in: homeURL, mirror: mirror, reserved: reserved, configured: configured, status: status))
-
-        var root = BackupTreeNode(id: "home", name: homeURL.lastPathComponent, detail: home, coverage: .home,
-                                  fixedChildren: children)
-        root.markChanges(parent: .home)
-        return root
-    }
-
-    /// The mirror's copy of home, or nil when the config mirror is off. Top-level names there have
-    /// no leading dot (see Paths.mirrorName).
-    nonisolated static var mirrorHome: URL? { Paths.configMirror?.appending(path: "home") }
-
-    /// Every hidden file and folder in the home folder, plus the Brewfile. The backup's folder list
-    /// leaves them out; the config mirror copies some (shell and app settings, the scripts) each
-    /// hour, and the mirror folder holds exactly what was copied.
-    private static func hiddenItems(in home: URL, mirror: URL?, reserved: Set<String>, configured: [String],
-                                    status: (String) -> Coverage) -> BackupTreeNode {
-        var nodes = entries(in: home, includeHidden: true).filter { $0.name.hasPrefix(".") }.map { entry in
-            let id = "home/.hidden/\(entry.name)", url = home.appending(path: entry.name)
-            if configured.contains(entry.name) {
-                return BackupTreeNode(id: id, name: entry.name, coverage: status(entry.name), url: url, isFile: !entry.isDirectory)
-            }
+                      rules: ExcludeRules? = nil, snapshotTime: Date? = nil,
+                      verifiedPaths: Set<String> = []) -> BackupTreeNode {
+        let evidence = CoverageEvidence(configured: configured, home: homeURL, snapshotPaths: snapshotPaths,
+                                        snapshotTime: snapshotTime, verifiedPaths: verifiedPaths,
+                                        rules: rules ?? ExcludeRules.load(home: homeURL))
+        let items: [Entry]
+        do { items = try entries(in: homeURL, rules: evidence.rules) }
+        catch { return unreadable(id: "home", name: homeURL.lastPathComponent, error: error) }
+        var visible: [BackupTreeNode] = [], hidden: [BackupTreeNode] = []
+        for entry in items {
+            let dot = entry.name.hasPrefix(".")
+            let id = (dot ? "home/.hidden/" : "home/") + entry.name
             let copyName = Paths.mirrorName(entry.name)
-            guard let mirror, !reserved.contains(copyName.lowercased()) else {   // no mirror, or that name belongs to something else
-                return BackupTreeNode(id: id, name: entry.name, coverage: .notBackedUp, url: url, isFile: !entry.isDirectory)
+            let canMirror = dot ? !reserved.contains(copyName.lowercased()) : entry.name == "Library"
+            let node = makeNode(entry, id: id, url: homeURL.appending(path: entry.name),
+                                copy: canMirror ? mirror?.appending(path: copyName) : nil, evidence: evidence)
+            if dot { hidden.append(node) } else { visible.append(node) }
+        }
+        let copied = hidden.filter { $0.coverage == .mirrored }.count
+        let skipped = hidden.filter { $0.coverage == .notBackedUp || $0.coverage == .excluded }.count
+        let partly = hidden.filter { $0.coverage == .partial }.count
+        let unknown = hidden.filter { $0.coverage == .unverified }.count
+        let direct = hidden.count - copied - skipped - unknown - partly
+        var summary: [String] = []
+        if copied > 0 { summary.append("\(copied) via config mirror") }
+        if direct > 0 { summary.append("\(direct) included directly") }
+        if partly > 0 { summary.append("\(partly) partial") }
+        if skipped > 0 { summary.append("\(skipped) skipped") }
+        if unknown > 0 { summary.append("\(unknown) unverified") }
+        if let mirror {
+            let exists = itemType(mirror.deletingLastPathComponent().appending(path: "Brewfile")) != nil
+            hidden.append(BackupTreeNode(id: "home/.hidden/Brewfile", name: "Brewfile",
+                                         detail: exists ? "Homebrew inventory in the config mirror" : "No Homebrew inventory found",
+                                         coverage: exists ? .mirrored : .notBackedUp, isFile: true))
+        }
+        let states = Set(hidden.map(\.coverage))
+        let group: Coverage = states.count == 1 && !states.contains(.verified) ? (states.first ?? .unverified) : .partial
+        visible.append(BackupTreeNode(id: "home/.hidden", name: "Hidden files and folders",
+                                      detail: summary.joined(separator: ", "), coverage: group, fixedChildren: hidden))
+        return BackupTreeNode(id: "home", name: homeURL.lastPathComponent, detail: homeURL.path, coverage: .home,
+                              fixedChildren: visible)
+    }
+
+    private static func makeNode(_ entry: Entry, id: String, url: URL, copy: URL?,
+                                 evidence: CoverageEvidence, inheritedExclusion: String? = nil) -> BackupTreeNode {
+        let status = evidence.assess(url, inheritedExclusion: inheritedExclusion)
+        var node = BackupTreeNode(id: id, name: entry.name, detail: status.detail, coverage: status.coverage,
+                                  url: url, isFile: !entry.isDirectory)
+        if status.coverage == .notBackedUp, let copy {
+            if id == "home/Library" {
+                node.coverage = .partial
+                node.detail = "Only selected items may be copied via the config mirror"
+                node.mirrorURL = copy
+            } else {
+                do { node = try mirrorNode(entry, id: id, url: url, copy: copy) }
+                catch { return unreadable(id: id, name: entry.name, error: error) }
             }
-            return mirrorNode(entry, id: id, url: url, copy: mirror.appending(path: copyName))
+        } else if status.coverage == .partial {
+            node.mirrorURL = copy
+        } else if entry.isDirectory, [.included, .verified, .pending].contains(status.coverage) {
+            let excludes = evidence.rules.rulesInside(url)
+            if !excludes.isEmpty {
+                node.inherits = status.coverage
+                node.coverage = .partial
+                node.detail = "Excludes " + listExcludes(excludes)
+            }
         }
-        let partly = nodes.filter { $0.coverage == .partial }.count
-        let copied = nodes.filter { $0.coverage == .mirrored }.count + partly
-        let skipped = nodes.filter { $0.coverage == .notBackedUp }.count
-        let direct = nodes.count - copied - skipped   // in the backup's own folder list
-        let brewfile = mirror.map { itemType($0.deletingLastPathComponent().appending(path: "Brewfile")) != nil } ?? true
-        if mirror != nil {
-            nodes.append(BackupTreeNode(id: "home/.hidden/Brewfile", name: "Brewfile",
-                                        detail: brewfile ? "Every Homebrew app and tool, regenerated each hour"
-                                                         : "Not written yet: the config mirror's brew bundle dump hasn't succeeded",
-                                        coverage: brewfile ? .mirrored : .notBackedUp, isFile: true))
-        }
-        let gaps = skipped + partly + (brewfile ? 0 : 1)
-        var group = BackupTreeNode(id: "home/.hidden", name: "Hidden files and folders",
-                                   detail: "\(copied) copied by the config mirror each hour" + (partly > 0 ? " (\(partly) in part)" : "")
-                                       + (direct > 0 ? ", \(direct) included directly" : "") + ", \(skipped) not backed up",
-                                   coverage: copied + direct == 0 ? .notBackedUp : gaps > 0 ? .partial : copied > 0 ? .mirrored : nodes.contains { $0.coverage == .waiting } ? .waiting : .backedUp,
-                                   fixedChildren: nodes)
-        group.tagsEveryChild = true
-        return group
-    }
-
-    /// Hidden files and folders when the backup covers the whole home folder: each is backed up
-    /// directly unless the excludes file skips it. The config mirror, when on, still copies some
-    /// of them; that copy is a second one, so only the Brewfile depends on it.
-    private static func directHiddenItems(in home: URL, mirror: URL?,
-                                          direct: (Entry, String) -> BackupTreeNode) -> BackupTreeNode {
-        var nodes = entries(in: home, includeHidden: true).filter { $0.name.hasPrefix(".") }.map { entry in
-            direct(entry, "home/.hidden/\(entry.name)")
-        }
-        let skipped = nodes.filter { $0.coverage == .excluded }.count
-        let inPart = nodes.filter { $0.coverage == .partial }.count
-        let backedUp = nodes.count - skipped
-        let brewfile = mirror.map { itemType($0.deletingLastPathComponent().appending(path: "Brewfile")) != nil } ?? true
-        if mirror != nil {
-            nodes.append(BackupTreeNode(id: "home/.hidden/Brewfile", name: "Brewfile",
-                                        detail: brewfile ? "Every Homebrew app and tool, regenerated each hour by the config mirror"
-                                                         : "Not written yet: the config mirror's brew bundle dump hasn't succeeded",
-                                        coverage: brewfile ? .mirrored : .notBackedUp, isFile: true))
-        }
-        // Before the first whole-home snapshot, everything not skipped is still waiting.
-        let waiting = nodes.contains { $0.coverage == .waiting || $0.inherits == .waiting }
-        var group = BackupTreeNode(id: "home/.hidden", name: "Hidden files and folders",
-                                   detail: "\(backedUp) included directly" + (inPart > 0 ? " (\(inPart) in part)" : "")
-                                       + ", \(skipped) skipped" + (brewfile ? "" : ", Brewfile missing"),
-                                   coverage: backedUp == 0 ? .excluded : waiting ? .waiting
-                                       : skipped + inPart > 0 || !brewfile ? .partial : .backedUp,
-                                   fixedChildren: nodes)
-        group.tagsEveryChild = true
-        return group
-    }
-
-    private static func partialDetail(_ base: Coverage, _ excludes: [String] = []) -> String {
-        let waiting = base == .waiting ? "; the rest joins the backup with the next run" : ""
-        guard !excludes.isEmpty else { return "Some items inside are skipped" + waiting }
-        return "Excludes: " + listExcludes(excludes) + waiting
+        node.evidence = evidence
+        return node
     }
 
     /// At most three rules, then "+N more".
@@ -174,7 +216,7 @@ struct BackupTreeNode: Identifiable, Hashable, Sendable {
 
     /// A hidden item marked by how much of it the config mirror holds: all of it, part of it (a
     /// folder some of whose contents, at any depth, were not copied), or none.
-    private static func mirrorNode(_ entry: Entry, id: String, url: URL, copy: URL) -> BackupTreeNode {
+    private static func mirrorNode(_ entry: Entry, id: String, url: URL, copy: URL) throws -> BackupTreeNode {
         guard let copyType = itemType(copy) else {
             let empty = entry.isDirectory && !hasFiles(url)
             return BackupTreeNode(id: id, name: entry.name, detail: empty ? "Empty: nothing to copy" : nil,
@@ -183,10 +225,10 @@ struct BackupTreeNode: Identifiable, Hashable, Sendable {
         guard entry.isDirectory, copyType == S_IFDIR else {
             return BackupTreeNode(id: id, name: entry.name, coverage: .mirrored, url: url, isFile: !entry.isDirectory)
         }
-        let copied = entries(in: copy, includeHidden: true)
+        let copied = try entries(in: copy)
         let copiedFolders = Dictionary(copied.map { ($0.name, $0.isDirectory) }, uniquingKeysWith: { first, _ in first })
         var missing = 0, inPart = 0
-        for item in entries(in: url, includeHidden: true) {
+        for item in try entries(in: url) {
             let source = url.appending(path: item.name)
             guard let copiedIsDirectory = copiedFolders[item.name] else {
                 // The mirror leaves out folders with no files in them, so those are not missing.
@@ -207,9 +249,10 @@ struct BackupTreeNode: Identifiable, Hashable, Sendable {
 
     /// Whether the mirror holds everything in a folder, at any depth. Stops at the first gap.
     static func fullyCopied(_ url: URL, into copy: URL) -> Bool {
-        let copied = Dictionary(entries(in: copy, includeHidden: true).map { ($0.name, $0.isDirectory) },
+        guard let sourceItems = try? entries(in: url), let copyItems = try? entries(in: copy) else { return false }
+        let copied = Dictionary(copyItems.map { ($0.name, $0.isDirectory) },
                                 uniquingKeysWith: { first, _ in first })
-        for item in entries(in: url, includeHidden: true) {
+        for item in sourceItems {
             let source = url.appending(path: item.name)
             guard let copiedIsDirectory = copied[item.name] else {
                 if !item.isDirectory || hasFiles(source) { return false }
@@ -243,66 +286,37 @@ struct BackupTreeNode: Identifiable, Hashable, Sendable {
 
     // MARK: Lazy children
 
-    /// The contents of a real folder, inheriting the folder's coverage. With a folder list,
-    /// inside ~/Library only the mirrored folders are covered; everything else there is not backed
-    /// up. Inside backed-up folders, whatever the excludes file or a CACHEDIR.TAG skips is marked
-    /// as such. Inside a hidden folder the config mirror copied, each item is compared with the
-    /// mirror.
+    private static func unreadable(id: String, name: String, error: Error) -> BackupTreeNode {
+        let denied = (error as? CocoaError)?.code == .fileReadNoPermission
+        return BackupTreeNode(id: id, name: name, detail: denied ? "Unreadable (permission denied)" : "Unreadable. " + error.localizedDescription,
+                              coverage: .unverified)
+    }
+
     static func loadChildren(of node: BackupTreeNode, rules: ExcludeRules? = nil) -> [BackupTreeNode] {
-        guard let url = node.url else { return [] }
-        if let mirror = node.mirrorURL {
-            return entries(in: url, includeHidden: true).map { entry in
-                var child = mirrorNode(entry, id: "\(node.id)/\(entry.name)", url: url.appending(path: entry.name),
-                                       copy: mirror.appending(path: entry.name))   // below the top level, names keep their dots
-                child.changesFromParent = node.coverage == .partial ? child.coverage != .notBackedUp : child.coverage != node.coverage
-                return child
-            }
-        }
-        let library = node.id == "home/Library"
-        let insideListedLibrary = node.mirrorOnlyLibrary
-        let rules = rules ?? ExcludeRules.load()
-        let mirrored = ["Fonts", "LaunchAgents"]
-        return entries(in: url, includeHidden: true).map { entry in
-            var coverage = node.inherits ?? node.coverage
-            var detail: String?
-            var inherits: Coverage?
-            let childURL = url.appending(path: entry.name)
-            if insideListedLibrary { coverage = mirrored.contains(entry.name) ? .mirrored : .notBackedUp }
-            if coverage == .backedUp || coverage == .waiting {
-                if let reason = rules.reason(for: childURL, isDirectory: entry.isDirectory) {
-                    (coverage, detail) = library && mirrored.contains(entry.name)
-                        ? (.mirrored, "Skipped by the backup, copied via the config mirror") : (.excluded, reason)
-                } else if entry.isDirectory, rules.skipsSomethingInside(childURL) {
-                    (inherits, coverage, detail) = (coverage, .partial, partialDetail(coverage, rules.rulesInside(childURL)))
-                }
-            }
-            var child = BackupTreeNode(id: "\(node.id)/\(entry.name)", name: entry.name, detail: detail, coverage: coverage,
-                                       url: childURL, isFile: !entry.isDirectory)
-            child.inherits = inherits
-            // Inside a folder that has exclusions, only the exceptions need a tag; icons say the rest.
-            if let base = node.inherits {
-                child.changesFromParent = coverage != base
-            } else {
-                child.changesFromParent = node.coverage == .partial ? coverage != .notBackedUp : coverage != node.coverage
-            }
+        guard let url = node.url, var evidence = node.evidence else { return node.fixedChildren ?? [] }
+        if let rules { evidence.rules = rules }
+        let items: [Entry]
+        do { items = try entries(in: url, rules: evidence.rules) }
+        catch { return [unreadable(id: node.id + "/", name: "Unreadable folder", error: error)] }
+        return items.map { entry in
+            let copy = node.mirrorURL?.appending(path: entry.name)
+            var child = makeNode(entry, id: "\(node.id)/\(entry.name)", url: url.appending(path: entry.name),
+                                 copy: copy, evidence: evidence,
+                                 inheritedExclusion: node.coverage == .excluded ? node.detail : nil)
+            child.changesFromParent = child.state != (node.state == .partial ? .notBackedUp : node.state)
             return child
         }
     }
 
     private struct Entry: Sendable { let name: String; let isDirectory: Bool }
-
-    /// Finder's clutter, never backed up and not worth a row.
     private static func ignored(_ name: String) -> Bool { name == ".DS_Store" || name == ".localized" }
 
-    /// Folders first, then files, each sorted the way Finder sorts names. Sockets (live
-    /// connections, not files) are left out. A symbolic link counts as a file: restic and the
-    /// config mirror both keep the link, not what it points to.
-    private static func entries(in url: URL, includeHidden: Bool) -> [Entry] {
-        let names = (try? FileManager.default.contentsOfDirectory(atPath: url.path(percentEncoded: false))) ?? []
-        return names
-            .filter { !ignored($0) && (includeHidden || !$0.hasPrefix(".")) }
+    private static func entries(in url: URL, rules: ExcludeRules? = nil) throws -> [Entry] {
+        try FileManager.default.contentsOfDirectory(atPath: url.path(percentEncoded: false))
+            .filter { !ignored($0) || rules?.decidingRule(forPath: url.appending(path: $0).path) != nil }
             .compactMap { name -> Entry? in
-                guard let type = itemType(url.appending(path: name)), type != S_IFSOCK else { return nil }
+                let type = itemType(url.appending(path: name))
+                guard type != S_IFSOCK else { return nil }
                 return Entry(name: name, isDirectory: type == S_IFDIR)
             }
             .sorted { lhs, rhs in
@@ -318,57 +332,73 @@ struct BackupTreeNode: Identifiable, Hashable, Sendable {
         return lstat(url.path(percentEncoded: false), &info) == 0 ? info.st_mode & S_IFMT : nil
     }
 
-    private mutating func markChanges(parent: Coverage) {
-        changesFromParent = coverage != parent
-        guard var kids = fixedChildren else { return }
-        for index in kids.indices {
-            kids[index].markChanges(parent: coverage)
-            if tagsEveryChild { kids[index].changesFromParent = true }
-        }
-        fixedChildren = kids
-    }
-
-    func count(_ coverage: Coverage) -> Int { (fixedChildren ?? []).filter { $0.coverage == coverage }.count }
-}
-
-extension BackupTreeNode.Coverage {
-    var tint: Color {
-        switch self {
-        case .backedUp: .green
-        case .waiting: .orange
-        case .partial: .secondary
-        case .mirrored: .blue
-        case .notBackedUp, .excluded: .secondary
-        case .home: .primary
-        }
-    }
-
-    var folderSymbol: String {
-        switch self {
-        case .home: "house.fill"
-        case .notBackedUp: "folder"
-        case .excluded: "folder.badge.minus"
-        default: "folder.fill"
-        }
-    }
-
-    /// Text shown only where coverage changes; plain "backed up" and "waiting" need no words
-    /// per row (waiting is explained once, in the header).
-    var tag: String? {
-        switch self {
-        case .partial: "Has exclusions"
-        case .mirrored: "Via config mirror"
-        case .notBackedUp: "Not backed up"
-        case .excluded: "Skipped"
-        case .backedUp, .waiting, .home: nil
-        }
-    }
 }
 
 // MARK: - View
 
-/// Coverage: the home folder as an outline. Every row's icon shows its real status; text tags
-/// appear only where status changes from the parent.
+/// Work only with materialized rows. A collapsed subtree can still contain a known match.
+struct CoverageRowItem: Identifiable {
+    let node: BackupTreeNode
+    let depth: Int
+    var id: String { node.id }
+    var expanded: Bool
+
+    static func rows(tree: BackupTreeNode, loaded: [String: [BackupTreeNode]], expanded: Set<String>,
+                     mode: String, query: String, collapsed: Set<String> = []) -> [Self] {
+        let filtering = mode != "All" || !query.isEmpty
+        var result: [Self] = []
+        func matches(_ node: BackupTreeNode) -> Bool {
+            guard query.isEmpty || node.name.localizedCaseInsensitiveContains(query) else { return false }
+            switch mode {
+            case "Excluded": return [.excluded, .notBackedUp, .unverified].contains(node.state)
+            case "Pending": return node.state == .pending
+            default: return true
+            }
+        }
+        func walk(_ node: BackupTreeNode, _ depth: Int) {
+            let children = node.fixedChildren ?? loaded[node.id]
+            let open = filtering ? children != nil && !collapsed.contains(node.id) : expanded.contains(node.id)
+            let index = result.count
+            result.append(Self(node: node, depth: depth, expanded: open))
+            if filtering || open { children?.forEach { walk($0, depth + 1) } }
+            guard filtering else { return }
+            // Leave unexplored branches reachable without launching a recursive disk walk.
+            let unexplored = query.isEmpty && node.isExpandable && children == nil
+                && (mode != "Pending" || ![.excluded, .notBackedUp, .mirrored].contains(node.state))
+            if result.count == index + 1, !matches(node), !unexplored { result.removeLast() }
+            else if !open { result.removeSubrange((index + 1)..<result.count) }
+        }
+        walk(tree, 0)
+        return result
+    }
+}
+
+struct ExclusionMatches: Equatable {
+    let paths: [String]
+    var index = 0
+    var current: String? { paths.indices.contains(index) ? paths[index] : nil }
+
+    init(_ paths: Set<String> = []) {
+        self.paths = paths.sorted { $0.localizedStandardCompare($1) == .orderedAscending }
+    }
+
+    mutating func move(_ step: Int) {
+        guard !paths.isEmpty else { return }
+        index = (index + step + paths.count) % paths.count
+    }
+
+    /// The outline has a virtual row between home and dotfiles.
+    func route(home: URL) -> [String] {
+        let root = ExcludeRules.highlightKey(home.path)
+        guard let current, CoverageSettings.isWithin(current, root: root) else { return [] }
+        let parts = current.dropFirst(root.count).split(separator: "/")
+        var result = ["home"]
+        if parts.first?.hasPrefix(".") == true { result.append("home/.hidden") }
+        for part in parts { result.append(result.last! + "/" + part) }
+        return result
+    }
+}
+
 struct CoverageView: View {
     @Environment(BackupModel.self) private var model
     @State private var tree: BackupTreeNode?
@@ -378,78 +408,95 @@ struct CoverageView: View {
         let demo = SnapshotRunner.outputDirectory != nil && CommandLine.arguments.contains("--portfolio")
         _expanded = State(initialValue: demo ? initialExpanded.union(["home/Library"]) : initialExpanded)
     }
+
     @State private var loaded: [String: [BackupTreeNode]] = [:]
     @State private var loading: Set<String> = []
+    @State private var settings: CoverageSettings?
     @State private var rules = ExcludeRules(rules: [])
-    @State private var exclusions: [ExclusionGroup] = []
-    @State private var exclusionsCounted = false
-    @State private var exclusionsTruncated = false
-    /// The exclusion block whose rows are highlighted in the tree.
+    @State private var groups: [ExclusionGroup] = []
+    @State private var countEntry: ExclusionCounter.Cache.Entry?
+    @State private var countTask: Task<Void, Never>?
     @State private var selectedExclusion: Int?
+    @State private var matches = ExclusionMatches()
+    @State private var revealError = false
     @State private var editingSettings = false
-    @State private var exclusionsLoaded = false
-    /// Per exclusion block: the paths it skips and the folders above them (from the counting walk).
-    @State private var highlightSkipped: [Int: Set<String>] = [:]
-    @State private var highlightHolders: [Int: Set<String>] = [:]
-    @State private var highlightsIncomplete = false
-    @State private var exclusionsTask: Task<Void, Never>?
-
-    private struct Row: Identifiable { let node: BackupTreeNode; let depth: Int; var id: String { node.id } }
-
+    @State private var verified: Set<String> = []
+    @State private var checkVersion = UUID()
+    @State private var generation = UUID()
     @State private var query = ""
     @State private var mode = "All"
+    @State private var collapsed: Set<String> = []
 
-    private var rows: [Row] {
+    private var rows: [CoverageRowItem] {
         guard let tree else { return [] }
-        var result: [Row] = []
-        func walk(_ node: BackupTreeNode, _ depth: Int) {
-            result.append(Row(node: node, depth: depth))
-            guard expanded.contains(node.id) else { return }
-            (node.fixedChildren ?? loaded[node.id] ?? []).forEach { walk($0, depth + 1) }
-        }
-        walk(tree, 0)
-        return result.filter { row in
-            let node = row.node
-            guard query.isEmpty || node.name.localizedCaseInsensitiveContains(query) else { return false }
-            switch mode {
-            case "Excluded": return node.coverage == .excluded || node.coverage == .notBackedUp
-            case "Pending": return node.coverage == .waiting || node.inherits == .waiting
-            default: return true
-            }
-        }
+        return CoverageRowItem.rows(tree: tree, loaded: loaded, expanded: expanded,
+                                    mode: mode, query: query, collapsed: collapsed)
     }
 
     private var latest: Snapshot? { model.repoError == nil ? model.localSnapshot : nil }
+    private var filtering: Bool { mode != "All" || !query.isEmpty }
+    private struct TreeInput: Equatable {
+        let settings: CoverageSettings?
+        let snapshot: Snapshot?
+        let checkVersion: UUID
+    }
 
     var body: some View {
-        List {
-            CoverageCheck(snapshot: latest, rules: rules).id(latest?.id)
-            Section {
-                ForEach(rows) { row in
-                    CoverageRow(node: row.node, depth: row.depth,
-                                isExpanded: expanded.contains(row.node.id),
-                                isLoading: loading.contains(row.node.id),
-                                isEmpty: loaded[row.node.id]?.isEmpty == true,
-                                highlight: highlight(of: row.node)) { toggle(row.node) }
+        ScrollViewReader { proxy in
+            List {
+                if let settings {
+                    CoverageCheck(snapshot: latest, evidence: CoverageEvidence(
+                        configured: settings.configured, home: settings.home, snapshotPaths: latest.map { Set($0.paths) },
+                        snapshotTime: latest?.time, rules: rules
+                    )) { path, found in
+                        if found { verified.insert(path) } else { verified.remove(path) }
+                        checkVersion = UUID()
+                    }
+                    .id(TreeInputID(settings: settings, snapshot: latest?.id))
+                    if let problem = rules.problem {
+                        Label(problem, systemImage: "exclamationmark.triangle").foregroundStyle(.orange)
+                    }
+                    if settings.roots.isEmpty {
+                        Label("No backup folders could be read from backup-paths.", systemImage: "exclamationmark.triangle")
+                    }
+                    importantExclusions(settings)
                 }
-            } header: {
-                CoverageHeader(tree: tree, latest: latest, runningSince: model.isBackingUp ? model.runStartedAt : nil)
-                    .textCase(nil)
+                Section {
+                    ForEach(rows) { row in
+                        CoverageRow(node: row.node, depth: row.depth, isExpanded: row.expanded,
+                                    isLoading: loading.contains(row.id), isEmpty: loaded[row.id]?.isEmpty == true,
+                                    highlight: highlight(of: row.node),
+                                    current: matches.current != nil && row.node.key == matches.current) { toggle(row) }
+                            .id(row.id)
+                    }
+                } header: {
+                    CoverageHeader(tree: tree, latest: latest).textCase(nil)
+                }
+                ExclusionsSection(groups: groups, entry: countEntry, counting: countTask != nil,
+                                  available: rules.problem == nil && settings?.roots.isEmpty == false,
+                                  rules: rules, selected: $selectedExclusion, edit: { editingSettings = true },
+                                  count: count, cancel: cancelCount)
             }
-            ExclusionsSection(groups: exclusions, counted: exclusionsCounted, loaded: exclusionsLoaded,
-                              truncated: exclusionsTruncated, highlightsIncomplete: highlightsIncomplete,
-                              unreadable: rules.unreadablePatterns,
-                              selected: $selectedExclusion, edit: { editingSettings = true })
+            .listStyle(.inset(alternatesRowBackgrounds: true))
+            .safeAreaInset(edge: .top) { matchControls }
+            .task(id: RevealID(generation: generation, path: matches.current)) {
+                guard let target = await reveal(), !Task.isCancelled else { return }
+                await Task.yield()
+                if !Task.isCancelled { proxy.scrollTo(target, anchor: .center) }
+            }
         }
-        .listStyle(.inset(alternatesRowBackgrounds: true))
-        .task(id: latest?.id) { await rebuild() }
-        .task { await loadExclusions() }
-        .onDisappear { exclusionsTask?.cancel() }
-        .sheet(isPresented: $editingSettings, onDismiss: { Task { await rebuild(); await loadExclusions() } }) {
+        .task(id: model.refreshedAt) { refreshSettings() }
+        .onChange(of: latest?.id) { verified.removeAll(); tree = nil }
+        .task(id: TreeInput(settings: settings, snapshot: latest, checkVersion: checkVersion)) { await rebuild() }
+        .onChange(of: selectedExclusion) { selectMatches() }
+        .onChange(of: mode) { collapsed.removeAll() }
+        .onChange(of: query) { collapsed.removeAll() }
+        .onDisappear { cancelCount() }
+        .sheet(isPresented: $editingSettings, onDismiss: refreshSettings) {
             SettingsEditor(expandSkipRules: true).environment(model)
         }
         .navigationTitle("Coverage")
-        .searchable(text: $query, prompt: "Filter expanded folders")
+        .searchable(text: $query, prompt: "Filter loaded folders and files")
         .toolbar {
             Picker("Show", selection: $mode) {
                 ForEach(["All", "Excluded", "Pending"], id: \.self) { Text($0) }
@@ -457,167 +504,186 @@ struct CoverageView: View {
         }
     }
 
-    /// Rows the selected exclusion block skips (or that sit inside a folder it skips), and the
-    /// folders above something it skips. Read from the sets the counting walk collected, so drawing
-    /// never touches the disk. A folder marked with CACHEDIR.TAG, and everything inside it, is not
-    /// in the sets.
+    private struct RevealID: Equatable {
+        let generation: UUID
+        let path: String?
+    }
+
+    private struct TreeInputID: Hashable {
+        let settings: CoverageSettings
+        let snapshot: String?
+    }
+
+    @ViewBuilder private func importantExclusions(_ settings: CoverageSettings) -> some View {
+        let important = rules.importantExclusions(home: settings.home)
+        if !important.isEmpty {
+            VStack(alignment: .leading, spacing: 4) {
+                Label("Important exclusions", systemImage: "exclamationmark.triangle").font(.headline)
+                Text(important.joined(separator: ", ")).textSelection(.enabled)
+                Text("App sandboxes are often skipped to avoid repeated uploads of caches and temporary files. Some apps keep their only copy of your data there. Inspect these folders and use Check in Snapshot on important files before relying on a backup.")
+                    .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            }
+        }
+    }
+
+    @ViewBuilder private var matchControls: some View {
+        if let selectedExclusion {
+            HStack {
+                Text(groups.first { $0.id == selectedExclusion }?.reason ?? "Exclusion").lineLimit(1)
+                Spacer()
+                if matches.current != nil {
+                    if revealError { Text("Path unavailable. Recount to refresh.").foregroundStyle(.secondary) }
+                    Text("Match \(matches.index + 1) of \(matches.paths.count)").monospacedDigit()
+                    Button("Previous match") { matches.move(-1) }.disabled(matches.paths.count < 2)
+                    Button("Next match") { matches.move(1) }.disabled(matches.paths.count < 2)
+                } else if countTask != nil {
+                    Button("Cancel", action: cancelCount)
+                } else if countEntry == nil {
+                    Button("Count excluded items", action: count)
+                } else {
+                    Text("No matches found")
+                }
+                Button("Clear") { self.selectedExclusion = nil }
+            }.controlSize(.small).padding(8).background(.bar)
+        }
+    }
+
+    private func selectMatches() {
+        revealError = false
+        matches = ExclusionMatches(selectedExclusion.flatMap { countEntry?.result.skipped[$0] } ?? [])
+    }
+
+    private func reveal() async -> String? {
+        revealError = false
+        guard let tree, matches.current != nil else { return nil }
+        let route = matches.route(home: Paths.home)
+        mode = "All"
+        query = ""
+        var node = tree
+        for id in route.dropFirst() {
+            expanded.insert(node.id)
+            let children = await load(node)
+            guard !Task.isCancelled else { return nil }
+            guard let child = children.first(where: { $0.id == id }) else { revealError = true; return nil }
+            node = child
+        }
+        return node.id
+    }
+
     private func highlight(of node: BackupTreeNode) -> RowHighlight? {
-        guard let selected = selectedExclusion else { return nil }
-        if let children = node.fixedChildren, node.url == nil {
-            // A virtual group (hidden files and folders) holds its children's highlights.
+        guard let selected = selectedExclusion, let result = countEntry?.result else { return nil }
+        if let children = node.fixedChildren {
             return children.contains { highlight(of: $0) != nil } ? .contains : nil
         }
-        guard let url = node.url else { return nil }
-        return RowHighlight.of(key: ExcludeRules.highlightKey(url.path(percentEncoded: false)),
-                               skipped: highlightSkipped[selected], holders: highlightHolders[selected])
+        guard let key = node.key else { return nil }
+        return RowHighlight.of(key: key, skipped: result.skipped[selected], holders: result.holders[selected])
     }
 
-    private func loadExclusions() async {
-        // One walk at a time: a newer call cancels the older one, and a cancelled walk writes nothing.
-        exclusionsTask?.cancel()
-        let task = Task { await runExclusionLoad() }
-        exclusionsTask = task
-        await task.value
+    private func refreshSettings() {
+        let current = CoverageSettings()
+        guard settings != current else { return }
+        cancelCount()
+        selectedExclusion = nil
+        tree = nil
+        settings = current
+        rules = current.rules
+        countEntry = ExclusionCounter.Cache.shared.lookup(current)
+        groups = countEntry?.result.applying(to: rules.groups) ?? rules.groups
     }
 
-    private func runExclusionLoad() async {
-        let loadedRules = ExcludeRules.load()
-        rules = loadedRules
-        let loadedGroups = loadedRules.groups
-        // The blocks are known as soon as the file is read: show them at once with "counting…".
-        if exclusionsLoaded, loadedGroups.map({ [$0.reason] + $0.patterns }) != exclusions.map({ [$0.reason] + $0.patterns }) {
-            // The blocks changed, so the old selection and the sets collected for them no longer fit.
-            selectedExclusion = nil
-            highlightSkipped = [:]
-            highlightHolders = [:]
-            highlightsIncomplete = false
-        }
-        exclusions = loadedGroups
-        exclusionsLoaded = true
-        exclusionsCounted = false
-        let configured = Self.configuredFolders()
-        let roots = configured.contains(".") ? [Paths.home] : configured.map { Paths.home.appending(path: $0) }
-        // The walk is synchronous and can take seconds on a large home folder: keep it off the main thread,
-        // but let cancelling this task stop it.
-        let worker = Task.detached(priority: .utility) { ExclusionCounter.count(rules: loadedRules, roots: roots) }
-        let result = await withTaskCancellationHandler {
-            await worker.value
-        } onCancel: {
-            worker.cancel()
-        }
-        guard !Task.isCancelled else { return }
-        for index in exclusions.indices { exclusions[index].matches = result.counts[exclusions[index].id] ?? 0 }
-        exclusionsTruncated = result.truncated
-        highlightSkipped = result.skipped
-        highlightHolders = result.holders
-        highlightsIncomplete = result.pathsTruncated
-        exclusionsCounted = true
-        if SnapshotRunner.outputDirectory != nil && CommandLine.arguments.contains("--portfolio") {
-            selectedExclusion = exclusions.first { ($0.matches ?? 0) > 0 }?.id
+    private func cancelCount() {
+        countTask?.cancel()
+        countTask = nil
+    }
+
+    private func count() {
+        refreshSettings()
+        guard let settings, rules.problem == nil, !settings.roots.isEmpty, countTask == nil else { return }
+        countTask = Task { [rules] in
+            let worker = Task.detached(priority: .utility) { ExclusionCounter.count(rules: rules, roots: settings.roots) }
+            let result = await withTaskCancellationHandler { await worker.value } onCancel: { worker.cancel() }
+            guard !Task.isCancelled else { return }
+            countTask = nil
+            guard settings == CoverageSettings() else { refreshSettings(); return }
+            ExclusionCounter.Cache.shared.store(result, for: settings)
+            countEntry = ExclusionCounter.Cache.shared.lookup(settings)
+            groups = result.applying(to: rules.groups)
+            selectMatches()
         }
     }
 
-    private func toggle(_ node: BackupTreeNode) {
-        if expanded.contains(node.id) {
-            withAnimation(.snappy(duration: 0.2)) { _ = expanded.remove(node.id) }
+    private func toggle(_ row: CoverageRowItem) {
+        let node = row.node
+        if row.expanded {
+            if filtering { collapsed.insert(node.id) } else { expanded.remove(node.id) }
             return
         }
-        withAnimation(.snappy(duration: 0.2)) { _ = expanded.insert(node.id) }
-        guard node.fixedChildren == nil, loaded[node.id] == nil, node.url != nil else { return }
+        if filtering { collapsed.remove(node.id) } else { expanded.insert(node.id) }
+        if !loading.contains(node.id) { Task { _ = await load(node) } }
+    }
+
+    private func load(_ node: BackupTreeNode) async -> [BackupTreeNode] {
+        if let known = node.fixedChildren ?? loaded[node.id] { return known }
+        let version = generation
         loading.insert(node.id)
-        Task {
-            let children = await Task.detached { BackupTreeNode.loadChildren(of: node) }.value
-            loaded[node.id] = children
-            loading.remove(node.id)
-        }
+        let children = await Task.detached { BackupTreeNode.loadChildren(of: node) }.value
+        guard generation == version else { return [] }
+        loading.remove(node.id)
+        loaded[node.id] = children
+        return children
     }
 
     private func rebuild() async {
-        let configured = Self.configuredFolders()
-        let snapshotPaths = latest.map { Set($0.paths) }
-        let rebuilt = await Task.detached { BackupTreeNode.build(configured: configured, snapshotPaths: snapshotPaths) }.value
+        guard let settings else { return }
+        let snapshot = latest
+        let rebuilt = await Task.detached { [rules, verified] in
+            BackupTreeNode.build(configured: settings.configured, snapshotPaths: snapshot.map { Set($0.paths) },
+                                 home: settings.home, rules: rules, snapshotTime: snapshot?.time, verifiedPaths: verified)
+        }.value
         guard !Task.isCancelled else { return }
+        generation = UUID()
         tree = rebuilt
-        loaded = [:]   // coverage may have changed: reload whatever is open, top down
-        guard let tree else { return }
-        var queue = tree.fixedChildren ?? []
-        while !queue.isEmpty {
-            let node = queue.removeFirst()
+        loaded = [:]
+        loading = []
+        var queue = tree?.fixedChildren ?? []
+        while let node = queue.popLast(), !Task.isCancelled {
             guard expanded.contains(node.id) else { continue }
-            let children: [BackupTreeNode]
-            if let fixed = node.fixedChildren {
-                children = fixed
-            } else {
-                children = await Task.detached { BackupTreeNode.loadChildren(of: node) }.value
-                loaded[node.id] = children
-            }
-            queue.append(contentsOf: children)
+            queue.append(contentsOf: await load(node))
         }
-    }
-
-    /// The shared folder list the backup script reads ("." is the whole home folder).
-    static func configuredFolders() -> [String] {
-        ((try? String(contentsOf: Paths.backupPathsFile, encoding: .utf8)) ?? "")
-            .split(separator: "\n").map { $0.trimmingCharacters(in: .whitespaces) }
-            .filter { !$0.isEmpty && !$0.hasPrefix("#") }
     }
 }
 
-/// Summary chips (count + icon, doubling as the legend), the latest snapshot, and a note only
-/// when folders are waiting.
 private struct CoverageHeader: View {
     let tree: BackupTreeNode?
     let latest: Snapshot?
-    let runningSince: Date?
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            if let tree {
-                HStack(spacing: 8) {
-                    chip(.backedUp, tree.count(.backedUp), "included")
-                    chip(.waiting, tree.count(.waiting), latest == nil ? "unverified" : "pending")
-                    chip(.partial, tree.count(.partial), "with exclusions")
-                    chip(.mirrored, tree.count(.mirrored), "config mirror")
-                    chip(.excluded, tree.count(.excluded), "skipped")
-                    chip(.notBackedUp, tree.count(.notBackedUp), "not backed up")
-                }
-            }
+        VStack(alignment: .leading, spacing: 5) {
             if let latest {
                 Label("Latest snapshot \(latest.shortID) · \(Format.clock(latest.time)) (\(Format.relative(latest.time).lowercased()))",
                       systemImage: "camera.aperture")
+            } else {
+                Text("No confirmed snapshot for this Mac. Coverage is unverified.")
+            }
+            if let children = tree?.fixedChildren {
+                let topLevel = children.flatMap { $0.fixedChildren ?? [$0] }
+                let summary = [BackupTreeNode.Coverage.verified, .included, .pending, .unverified].compactMap { state -> String? in
+                    let count = topLevel.filter {
+                        state == .unverified ? [.excluded, .notBackedUp, .unverified].contains($0.state) : $0.state == state
+                    }.count
+                    return count > 0 ? "\(count) \(state.tag ?? "")" : nil
+                }
+                if !summary.isEmpty {
+                    Text("Top level · " + summary.joined(separator: " · ")).font(.caption).monospacedDigit()
+                }
+                Text("Check a path to verify it. A folder match confirms only the folder itself.")
                     .font(.caption).foregroundStyle(.secondary)
             }
-            if latest == nil { Text("No confirmed snapshot for this Mac. Coverage is unverified.").foregroundStyle(.secondary) }
-            if latest != nil, let tree, tree.count(.waiting) > 0 {
-                Label(waitingText(tree.count(.waiting)), systemImage: "clock")
-                    .font(.caption).foregroundStyle(.orange)
-            }
         }
-        .padding(.bottom, 6)
-    }
-
-    @ViewBuilder
-    private func chip(_ coverage: BackupTreeNode.Coverage, _ count: Int, _ label: String) -> some View {
-        if count > 0 {
-            HStack(spacing: 5) {
-                Image(systemName: coverage.folderSymbol).foregroundStyle(coverage.tint)
-                Text("\(count)").font(.callout.weight(.semibold)).monospacedDigit()
-                Text(label).font(.callout).foregroundStyle(.secondary)
-            }
-            .padding(.horizontal, 9).padding(.vertical, 4)
-            .background(.quaternary.opacity(0.5), in: .capsule)
-        }
-    }
-
-    private func waitingText(_ count: Int) -> String {
-        let folders = "\(count) folder\(count == 1 ? "" : "s")"
-        if let runningSince { return "\(folders) join the backup when the run that started at \(Format.clock(runningSince)) finishes." }
-        return "\(folders) join the backup with the next run."
     }
 }
 
-/// One outline row: fixed indent, a fixed-width chevron column centered on the row, status icon,
-/// name, optional detail, and a trailing tag only where status changes.
+/// Show the status in text even when the icon and tint match the parent.
 private struct CoverageRow: View {
     let node: BackupTreeNode
     let depth: Int
@@ -625,6 +691,7 @@ private struct CoverageRow: View {
     let isLoading: Bool
     let isEmpty: Bool
     var highlight: RowHighlight?
+    let current: Bool
     let toggle: () -> Void
 
     var body: some View {
@@ -642,8 +709,8 @@ private struct CoverageRow: View {
                 }
             }
             .frame(width: 14, height: 14)
-            Image(systemName: node.isFile ? "doc" : node.coverage.folderSymbol)
-                .foregroundStyle(node.coverage.tint)
+            Image(systemName: node.isFile ? "doc" : node.state.folderSymbol)
+                .foregroundStyle(node.state.tint)
                 .frame(width: 20)
             VStack(alignment: .leading, spacing: 1) {
                 Text(node.name).foregroundStyle(node.coverage == .notBackedUp || node.coverage == .excluded ? .secondary : .primary)
@@ -652,8 +719,9 @@ private struct CoverageRow: View {
                 }
             }
             Spacer(minLength: 12)
-            if node.changesFromParent, let tag = node.coverage.tag {
-                Text(tag).font(.caption).foregroundStyle(.secondary)
+            if current { Image(systemName: "scope").accessibilityLabel("Current match") }
+            if let tag = node.statusLabel {
+                Text(tag).font(.caption).foregroundStyle(node.state.tint).fixedSize()
             }
         }
         .padding(.vertical, 2)
@@ -692,6 +760,12 @@ struct ExcludeRules: Sendable {
     }
 
     let rules: [Rule]
+    private(set) var fileUnavailable = false
+    var problem: String? {
+        if fileUnavailable { return "The excludes file is missing or unreadable. Check your settings before backing up." }
+        if rules.contains(where: \.invalid) { return "The excludes file contains an invalid pattern. Review Exclusions." }
+        return nil
+    }
 
     static let defaultReason = "Listed in the excludes file"
     static let cacheReason = "Marked by its build tool (CACHEDIR.TAG); rebuilt from the project's files"
@@ -731,9 +805,22 @@ struct ExcludeRules: Sendable {
         self.rules = rules
     }
 
-    static func load(home: URL = Paths.home) -> ExcludeRules {
-        ExcludeRules(text: (try? String(contentsOf: Paths.excludesFile, encoding: .utf8)) ?? "",
-                     home: home.path(percentEncoded: false))
+    init(data: Data?, home: URL) {
+        guard let data, let text = String(data: data, encoding: .utf8) else {
+            self.init(rules: [])
+            fileUnavailable = true
+            return
+        }
+        self.init(text: text, home: home.path(percentEncoded: false))
+    }
+
+    static func contents(of file: URL) -> Data? {
+        guard BackupConfig.excludesState(at: file) == .readable else { return nil }
+        return try? Data(contentsOf: file)
+    }
+
+    static func load(home: URL = Paths.home, file: URL = Paths.excludesFile) -> ExcludeRules {
+        ExcludeRules(data: contents(of: file), home: home)
     }
 
     /// Why the backup skips this item, or nil if it does not.
@@ -928,27 +1015,45 @@ private struct ExclusionsSection: View {
     @Environment(BackupModel.self) private var model
     @State private var showUnused = false
     let groups: [ExclusionGroup]
-    let counted: Bool
-    let loaded: Bool
-    let truncated: Bool
-    let highlightsIncomplete: Bool
-    /// Every pattern restic cannot read, "!" lines included (those have no row of their own).
-    let unreadable: [String]
+    let entry: ExclusionCounter.Cache.Entry?
+    let counting: Bool
+    let available: Bool
+    let rules: ExcludeRules
+    private var unreadable: [String] { rules.unreadablePatterns }
     @Binding var selected: Int?
     let edit: () -> Void
+    let count: () -> Void
+    let cancel: () -> Void
 
     var body: some View {
         Section {
-            if !loaded {
-                Text("Reading the excludes file…").foregroundStyle(.secondary)
+            if rules.fileUnavailable {
+                Text("Exclusions unavailable").foregroundStyle(.secondary)
             } else if groups.isEmpty {
                 Text("No skip rules in the excludes file. Folders a build tool marked as a cache (CACHEDIR.TAG) are still skipped.")
                     .foregroundStyle(.secondary)
             } else {
-                if counted && !truncated && groups.contains(where: { $0.matches == 0 }) {
+                HStack {
+                    if counting {
+                        ProgressView().controlSize(.small)
+                        Text("Counting…")
+                        Button("Cancel", action: cancel)
+                    } else {
+                        Button(entry == nil ? "Count excluded items" : "Recount", action: count)
+                            .disabled(!available)
+                    }
+                    if let entry {
+                        Text("Last counted \(entry.countedAt.formatted(date: .abbreviated, time: .standard))")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                }
+                if let result = entry?.result, result.unreadableCount > 0 {
+                    Label("Unreadable folders: \(result.unreadableCount). Counts are partial.", systemImage: "exclamationmark.triangle")
+                }
+                if groups.contains(where: { $0.matches == 0 && !$0.partial }) {
                     Toggle("Show rules with no matches", isOn: $showUnused)
                 }
-                ForEach(groups.filter { showUnused || !counted || truncated || $0.matches != 0 || !$0.invalidPatterns.isEmpty }) { group in
+                ForEach(groups.filter { showUnused || $0.partial || $0.matches != 0 || $0.id == selected || !$0.invalidPatterns.isEmpty }) { group in
                     DisclosureGroup {
                         ForEach(group.patterns, id: \.self) { pattern in
                             if group.invalidPatterns.contains(pattern) {
@@ -976,6 +1081,7 @@ private struct ExclusionsSection: View {
                                     .foregroundStyle(selected == group.id ? Color.accentColor : Color.secondary)
                             }
                             .buttonStyle(.borderless)
+                            .disabled(!available)
                             .help(selected == group.id ? "Stop highlighting the rows this block skips" : "Highlight the rows this block skips")
                             .accessibilityLabel(selected == group.id ? "Stop highlighting" : "Highlight matching rows")
                         }
@@ -994,7 +1100,6 @@ private struct ExclusionsSection: View {
                 Button("Edit…", action: edit).buttonStyle(.link)
                     .disabled(model.settingsBusy)
                     .help(model.settingsBusy ? "Wait for the current job to finish before editing." : "Edit skip rules")
-                    .help("Open Edit Settings at the skip rules")
             }
             .textCase(nil)
         } footer: {
@@ -1005,11 +1110,11 @@ private struct ExclusionsSection: View {
                         .foregroundStyle(.orange)
                         .textSelection(.enabled)
                 }
-                if truncated {
-                    Text("The home folder is very large, so the counts stopped early and are lower than the real numbers.")
+                if entry?.result.truncated == true {
+                    Text("Counting stopped at the scan limit. More items may be excluded.")
                 }
-                if highlightsIncomplete {
-                    Text("Some blocks skip very many items, so their highlight does not show every one.")
+                if groups.contains(where: \.partial) {
+                    Text("Partial results may omit matches from counts or navigation.")
                 }
             }
             .font(.caption).foregroundStyle(.secondary)
@@ -1017,7 +1122,8 @@ private struct ExclusionsSection: View {
     }
 
     private func countText(_ group: ExclusionGroup) -> String {
-        guard counted, let matches = group.matches else { return "counting…" }
+        guard let matches = group.matches else { return "" }
+        if group.partial { return "\(matches.formatted()) · Partial" }
         return "\(matches) item\(matches == 1 ? "" : "s")"
     }
 }

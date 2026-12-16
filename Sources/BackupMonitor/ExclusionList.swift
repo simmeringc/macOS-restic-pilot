@@ -9,8 +9,9 @@ struct ExclusionGroup: Identifiable, Sendable {
     let patterns: [String]
     /// Indexes into `ExcludeRules.rules`.
     let ruleIndexes: [Int]
-    /// How many folders or files in the backup this block skips; nil while counting.
+    /// How many folders or files in the backup this block skips; nil before the first count.
     var matches: Int?
+    var partial = false
     /// Patterns restic cannot read (it refuses to run with them).
     var invalidPatterns: [String] = []
 }
@@ -75,62 +76,162 @@ extension ExcludeRules {
     }
 }
 
-/// Counts, for each block of the excludes file, how many folders or files under the backed-up
-/// folders it skips. It walks the disk (the skipped items are not in the snapshot), does not look
-/// inside a folder that is itself skipped, and stops after `limit` entries so a huge home folder
-/// cannot keep it busy.
+/// Capture both inputs together. The exact file bytes are the fingerprint, including comments,
+/// negations and same-size edits. A missing file is distinct from an intentional empty file.
+struct CoverageSettings: Hashable, Sendable {
+    let home: URL
+    let configured: [String]
+    let excludes: Data?
+
+    init(home: URL = Paths.home, pathsFile: URL = Paths.backupPathsFile, excludesFile: URL = Paths.excludesFile) {
+        self.home = home
+        let paths = (try? BackupConfig.settingsText(at: pathsFile)) ?? ""
+        configured = paths.split(separator: "\n").map(String.init).filter { !$0.hasPrefix("#") }
+        excludes = ExcludeRules.contents(of: excludesFile)
+    }
+
+    var rules: ExcludeRules {
+        ExcludeRules(data: excludes, home: home)
+    }
+
+    var roots: [URL] {
+        Self.roots(configured, home: home)
+    }
+
+    static func roots(_ configured: [String], home: URL) -> [URL] {
+        if configured.contains(".") { return [home] }
+        var roots: [URL] = []
+        for parts in configured.map(ExcludeRules.split).sorted(by: { $0.count < $1.count }) {
+            guard let first = parts.first, first != "..", first != "/" else { continue }
+            let url = home.appending(path: parts.joined(separator: "/"), directoryHint: .isDirectory)
+            let key = ExcludeRules.highlightKey(url.path)
+            if !roots.contains(where: { isWithin(key, root: ExcludeRules.highlightKey($0.path)) }) {
+                roots.append(url)
+            }
+        }
+        return roots
+    }
+
+    static func isWithin(_ path: String, root: String) -> Bool {
+        path == root || path.hasPrefix(root == "/" ? "/" : root + "/")
+    }
+}
+
+/// Count skipped items without descending into excluded folders. Only a user action starts a walk.
 enum ExclusionCounter {
     struct Result: Sendable {
         var counts: [Int: Int] = [:]
         var truncated = false
-        /// For each block: the paths it skips, and the folders above them. Coverage highlights rows
-        /// from these sets, so a redraw never reads the disk. Kept per block up to `pathLimit`.
+        var unreadablePaths: Set<String> = []
+        var unreadableCount: Int { unreadablePaths.count }
+        var partialGroups: Set<Int> = []
         var skipped: [Int: Set<String>] = [:]
         var holders: [Int: Set<String>] = [:]
-        /// Some block skipped more items than `pathLimit`, so its highlight is incomplete.
-        var pathsTruncated = false
+
+        func applying(to groups: [ExclusionGroup]) -> [ExclusionGroup] {
+            groups.map { group in
+                var group = group
+                group.matches = counts[group.id, default: 0]
+                group.partial = partialGroups.contains(group.id)
+                return group
+            }
+        }
+
+        mutating func record(_ key: String, group: Int, pathLimit: Int) {
+            counts[group, default: 0] += 1
+            guard skipped[group, default: []].count < pathLimit else {
+                partialGroups.insert(group)
+                return
+            }
+            skipped[group, default: []].insert(key)
+            var parent = (key as NSString).deletingLastPathComponent
+            while parent.count > 1, holders[group, default: []].insert(parent).inserted {
+                parent = (parent as NSString).deletingLastPathComponent
+            }
+        }
+    }
+
+    /// A single session-local result survives leaving Coverage. Never persist private file lists.
+    @MainActor final class Cache {
+        static let shared = Cache()
+        struct Entry {
+            let result: Result
+            let countedAt: Date
+        }
+        private var key: CoverageSettings?
+        private var entry: Entry?
+
+        func lookup(_ settings: CoverageSettings) -> Entry? {
+            if key != settings { key = settings; entry = nil }
+            return entry
+        }
+
+        func store(_ result: Result, for settings: CoverageSettings, at date: Date = .now) {
+            key = settings
+            entry = Entry(result: result, countedAt: date)
+        }
     }
 
     static let pathLimit = 20_000
 
-    static func count(rules: ExcludeRules, roots: [URL], limit: Int = 400_000) -> Result {
+    static func count(rules: ExcludeRules, roots: [URL], limit: Int = 400_000, pathLimit: Int = pathLimit) -> Result {
         var result = Result()
         let prepared = rules.preparedRules()
         var seen = 0
-        let keys: [URLResourceKey] = [.isDirectoryKey, .isSymbolicLinkKey]
-        for root in roots {
+        var unreadable = Set<String>()
+        let keys: [URLResourceKey] = [.isDirectoryKey, .isSymbolicLinkKey, .fileResourceTypeKey]
+        func skipped(_ url: URL, directory: Bool) -> Bool {
+            let key = ExcludeRules.highlightKey(url.path(percentEncoded: false))
+            if directory, ExcludeRules.hasCacheTag(key) { return true }
+            guard let index = rules.decidingRule(prepared: prepared, pathParts: ExcludeRules.split(key)),
+                  let group = prepared[index].group else { return false }
+            result.record(key, group: group, pathLimit: pathLimit)
+            return true
+        }
+        rootsLoop: for root in roots {
+            if Task.isCancelled { break }
+            if skipped(root, directory: true) { continue }
             guard let walker = FileManager.default.enumerator(at: root, includingPropertiesForKeys: keys,
-                                                              options: [], errorHandler: { _, _ in true }) else { continue }
+                                                              options: [], errorHandler: { url, _ in
+                unreadable.insert(ExcludeRules.highlightKey(url.path))
+                return !Task.isCancelled
+            }) else {
+                unreadable.insert(ExcludeRules.highlightKey(root.path))
+                continue
+            }
             for case let url as URL in walker {
+                if Task.isCancelled { break rootsLoop }
                 seen += 1
-                if seen > limit { result.truncated = true; return result }
-                let values = try? url.resourceValues(forKeys: Set(keys))
-                let isDirectory = values?.isDirectory == true && values?.isSymbolicLink != true
-                let path = url.path(percentEncoded: false)
-                // restic's --exclude-caches keeps only the folder and its CACHEDIR.TAG and skips the
-                // rest, so nothing inside is counted, and the folder is not counted under a rule.
-                if isDirectory, ExcludeRules.hasCacheTag(path) {
+                if seen > limit { result.truncated = true; break rootsLoop }
+                do {
+                    let values = try url.resourceValues(forKeys: Set(keys))
+                    if values.fileResourceType == .socket { continue }
+                    let directory = values.isDirectory == true && values.isSymbolicLink != true
+                    if skipped(url, directory: directory), directory { walker.skipDescendants() }
+                } catch {
+                    unreadable.insert(ExcludeRules.highlightKey(url.path))
                     walker.skipDescendants()
-                    continue
-                }
-                let pathParts = ExcludeRules.split(ExcludeRules.canonical(path))
-                if seen % 512 == 0, Task.isCancelled { return result }
-                if let rule = rules.decidingRule(prepared: prepared, pathParts: pathParts), let group = prepared[rule].group {
-                    result.counts[group, default: 0] += 1
-                    if result.skipped[group, default: []].count >= pathLimit { result.pathsTruncated = true }
-                    if result.skipped[group, default: []].count < pathLimit {
-                        let canonicalPath = ExcludeRules.highlightKey(path)
-                        result.skipped[group, default: []].insert(canonicalPath)
-                        var parent = (canonicalPath as NSString).deletingLastPathComponent
-                        while parent.count > 1, result.holders[group, default: []].insert(parent).inserted {
-                            parent = (parent as NSString).deletingLastPathComponent
-                        }
-                    }
-                    if isDirectory { walker.skipDescendants() }
                 }
             }
         }
+        result.unreadablePaths = unreadable
+        if result.truncated || !unreadable.isEmpty || Task.isCancelled {
+            result.partialGroups.formUnion(rules.groups.map(\.id))
+        }
         return result
+    }
+}
+
+extension ExcludeRules {
+    /// Evaluate active rules (including later exceptions) without walking the user's files.
+    func importantExclusions(home: URL) -> [String] {
+        let folders = ["Library/Containers", "Library/Group Containers", "Library/Application Support",
+                       "Library/Mail", "Library/Messages", "Documents", "Desktop", "Pictures", "Movies", "Music"]
+        return folders.compactMap { folder in
+            let path = home.appending(path: folder, directoryHint: .isDirectory).path
+            guard let index = decidingRule(forPath: path), !rules[index].invalid else { return nil }
+            return "~/" + folder
+        }
     }
 }
 

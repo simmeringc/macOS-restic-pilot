@@ -178,3 +178,98 @@ import Testing
         #expect(rules.rulesInside(root).sorted() == ["Whole"])
     }
 }
+
+@Suite struct ExclusionScanning {
+    private func temporaryRoot() throws -> URL {
+        let root = FileManager.default.temporaryDirectory.appending(path: "scan-\(UUID())")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        return root
+    }
+
+    @Test func unreadableFoldersMakeCountsPartial() throws {
+        let root = try temporaryRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let locked = root.appending(path: "private")
+        try FileManager.default.createDirectory(at: locked, withIntermediateDirectories: true)
+        try Data().write(to: locked.appending(path: "secret.tmp"))
+        try Data().write(to: root.appending(path: "visible.tmp"))
+        try #require(chmod(locked.path, 0o000) == 0)
+        defer { chmod(locked.path, 0o700) }
+        let rules = ExcludeRules(text: "*.tmp", home: root.path)
+        let result = ExclusionCounter.count(rules: rules, roots: [root])
+        #expect(result.unreadablePaths == [ExcludeRules.highlightKey(locked.path)])
+        #expect(result.unreadableCount == 1)
+        #expect(result.counts[0] == 1)
+        #expect(result.applying(to: rules.groups).first?.partial == true)
+    }
+
+    @Test func pathLimitAffectsOneGroupAndWalkLimitAffectsAll() throws {
+        let root = try temporaryRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        for file in ["a.tmp", "b.tmp", "c.log"] { try Data().write(to: root.appending(path: file)) }
+        let rules = ExcludeRules(text: "*.tmp\n\n*.log", home: root.path)
+        let paths = ExclusionCounter.count(rules: rules, roots: [root], pathLimit: 1)
+        #expect(paths.counts == [0: 2, 1: 1])
+        #expect(paths.skipped[0]?.count == 1)
+        #expect(paths.applying(to: rules.groups).map(\.partial) == [true, false])
+        #expect(!paths.truncated)
+        let limited = ExclusionCounter.count(rules: rules, roots: [root], limit: 1)
+        #expect(limited.truncated)
+        #expect(limited.applying(to: rules.groups).allSatisfy { $0.partial })
+    }
+
+    @MainActor @Test func cacheNeedsACompletedScanAndInvalidatesOnEitherInput() throws {
+        let root = try temporaryRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let paths = root.appending(path: "backup-paths")
+        let excludes = root.appending(path: "excludes")
+        func settings() -> CoverageSettings { CoverageSettings(home: root, pathsFile: paths, excludesFile: excludes) }
+        let cache = ExclusionCounter.Cache()
+        try Data("Projects\nProjects/Important\n".utf8).write(to: paths)
+        try Data("*.tmp".utf8).write(to: excludes)
+        let first = settings()
+        #expect(first.roots.count == 1)
+        #expect(cache.lookup(first) == nil)
+        let time = Date(timeIntervalSince1970: 123)
+        cache.store(ExclusionCounter.Result(counts: [0: 2]), for: first, at: time)
+        #expect(cache.lookup(settings())?.countedAt == time)
+        #expect(cache.lookup(settings())?.result.counts == [0: 2])
+        try Data("*.log".utf8).write(to: excludes)
+        #expect(cache.lookup(settings()) == nil)
+        cache.store(ExclusionCounter.Result(), for: settings())
+        try Data(".".utf8).write(to: paths)
+        #expect(cache.lookup(settings()) == nil)
+        cache.store(ExclusionCounter.Result(), for: settings())
+        try FileManager.default.removeItem(at: excludes)
+        #expect(cache.lookup(settings()) == nil)
+        #expect(settings().rules.fileUnavailable)
+    }
+
+    @Test func importantExclusionsRespectExceptionsAndIgnoreNarrowRules() {
+        let home = URL(filePath: "/fixture", directoryHint: .isDirectory)
+        let rules = ExcludeRules(text: """
+            $HOME/Library/Containers
+            $HOME/Library/Group Containers
+            !$HOME/Library/Group Containers
+            $HOME/Library/Mail/Index
+            $HOME/Documents
+            """, home: home.path)
+        #expect(rules.importantExclusions(home: home) == ["~/Library/Containers", "~/Documents"])
+    }
+
+    @Test func navigationUsesStableSortedTargetsAndVirtualHiddenAncestor() {
+        let home = URL(filePath: "/fixture", directoryHint: .isDirectory)
+        var targets = ExclusionMatches(["/fixture/Projects/B", "/fixture/Projects/A"])
+        #expect(targets.route(home: home) == ["home", "home/Projects", "home/Projects/A"])
+        targets.move(-1)
+        #expect(targets.current == "/fixture/Projects/B")
+        targets.move(1)
+        #expect(targets.index == 0)
+        let hidden = ExclusionMatches(["/fixture/.config/nvim/file"])
+        #expect(hidden.route(home: home) == ["home", "home/.hidden", "home/.hidden/.config",
+                                            "home/.hidden/.config/nvim", "home/.hidden/.config/nvim/file"])
+        var empty = ExclusionMatches()
+        empty.move(-1)
+        #expect(empty.current == nil)
+    }
+}
