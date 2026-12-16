@@ -61,68 +61,189 @@ struct SnapshotSearch: View {
     let reveal: (Snapshot, String) -> Void
     @State private var query = ""
     @State private var all = false
-    @State private var results: [Hit] = []
+    @State private var deletedOnly = false
+    @State private var results: [SnapshotHit] = []
     @State private var status = ""
     @State private var search: Task<Void, Never>?
-
-    struct Hit: Identifiable {
-        let snapshot: Snapshot
-        let path: String
-        var id: String { snapshot.id + path }
-    }
 
     var body: some View {
         VStack(alignment: .leading) {
             HStack {
                 TextField("File or folder name", text: $query)
-                Toggle("All snapshots", isOn: $all)
+                Toggle("All snapshots", isOn: $all).disabled(deletedOnly)
+                Toggle("Deleted Items", isOn: $deletedOnly)
+                    .onChange(of: deletedOnly) { _, value in
+                        if value { all = true }
+                        results = []
+                        status = ""
+                    }
                 Button("Search") { search = Task { await find() } }
                     .keyboardShortcut(.defaultAction).disabled(query.trimmingCharacters(in: .whitespaces).isEmpty)
             }.disabled(search != nil)
-            Text("Search older snapshots for deleted items. This can take several minutes.").foregroundStyle(.secondary)
+            .onChange(of: all) { results = []; status = "" }
+            .onChange(of: query) { results = []; status = "" }
+            Text("Deleted means missing from the latest snapshot. Dates cover the snapshots searched.")
+                .font(.callout).foregroundStyle(.secondary)
             List(results) { item in
-                Button {
-                    reveal(item.snapshot, item.path)
-                    dismiss()
-                } label: {
-                    VStack(alignment: .leading) {
-                        Text(item.path).lineLimit(1).truncationMode(.middle)
-                        Text(Format.clock(item.snapshot.time) + " · " + item.snapshot.shortID).font(.caption)
+                DisclosureGroup {
+                    ForEach(item.snapshots) { source in
+                        Button("\(Format.clock(source.time)) · \(source.shortID)") { open(item.path, in: source) }
+                            .buttonStyle(.link)
                     }
-                }.buttonStyle(.plain)
+                } label: {
+                    Button { open(item.path, in: item.snapshots[0]) } label: {
+                        VStack(alignment: .leading) {
+                            HStack {
+                                Text(item.path).lineLimit(1).truncationMode(.middle).help(item.path)
+                                if item.deleted {
+                                    Label("Deleted", systemImage: "trash").font(.caption).foregroundStyle(.orange)
+                                }
+                            }
+                            Text("First seen \(Format.clock(item.firstSeen)) · Last seen \(Format.clock(item.lastSeen)) · \(item.snapshots.count) snapshots")
+                                .font(.caption).foregroundStyle(.secondary)
+                        }
+                    }.buttonStyle(.plain)
+                }
             }
-            HStack { Text(status); Spacer(); Button("Close") { dismiss() }.keyboardShortcut(.cancelAction) }
-        }.padding().frame(width: 640, height: 430).onDisappear { search?.cancel() }
+            HStack {
+                Text(status).font(.callout)
+                Spacer()
+                if search != nil { Button("Stop") { search?.cancel() } }
+                Button("Close") { dismiss() }.keyboardShortcut(.cancelAction)
+            }
+        }.padding().frame(width: 670, height: 430).onDisappear { search?.cancel() }
+    }
+
+    private func open(_ path: String, in source: Snapshot) {
+        search?.cancel()
+        reveal(source, path)
+        dismiss()
     }
 
     private func find() async {
         defer { search = nil }
         results = []
         let targets = all ? snapshots : [current]
-        var failed = 0
-        for (index, snapshot) in targets.enumerated() {
+        status = "Searching \(targets.count) snapshots…"
+        await SnapshotLookup.run(query, in: targets, latestID: snapshots.first?.id ?? current.id,
+                                 deletedOnly: deletedOnly) { checked, failed, hits, capped in
             guard !Task.isCancelled else { return }
-            status = "Searching \(index + 1) of \(targets.count)…"
-            do {
-                let paths = try await Restic.find(query, in: snapshot)
-                for path in paths {
-                    if results.count >= 250 { status = "First 250 results. Narrow your search."; return }
-                    results.append(Hit(snapshot: snapshot, path: path))
-                }
-            } catch { failed += 1 }
+            results = hits
+            status = "\(hits.count) matches · \(checked) of \(targets.count) checked"
+            if failed > 0 { status += " · \(failed) unreadable" }
+            if capped { status += " · 250-path limit. Narrow your search." }
         }
-        status = "\(results.count) matches · \(failed) unreadable snapshots"
+        if Task.isCancelled { status = "Stopped · Partial results" }
     }
 }
 
 extension Restic {
+    // find emits one JSON array per command. Each group has a full snapshot ID after
+    // its matches. Snapshots with no matches can be omitted entirely.
+    struct FindMatch: Decodable, Sendable {
+        let path: String
+        let type: String?
+        let mtime: String?
+        let size: Int64?
+    }
+
+    private struct FindGroup: Decodable {
+        let snapshot: String
+        let matches: [FindMatch]?
+    }
+
     static func find(_ query: String, in snapshot: Snapshot) async throws -> [String] {
-        struct Group: Decodable {
-            struct Match: Decodable { let path: String }
-            let matches: [Match]?
+        let matches = try await findBatch(pattern: "*" + escapeGlob(query) + "*", in: [snapshot],
+                                          scope: snapshot.source == nil ? Paths.config.scope : nil)
+        return matches[snapshot.id, default: []].map(\.path)
+    }
+
+    private static func findBatch(pattern: String, in snapshots: [Snapshot], scope: String?) async throws -> [String: [FindMatch]] {
+        guard let first = snapshots.first, snapshots.allSatisfy({ $0.source == first.source }) else {
+            throw Failure.command("Choose snapshots from one repository.")
         }
-        let data = try await run(["find", "--ignore-case", "--snapshot", snapshot.id, "*" + escapeGlob(query) + "*"], source: snapshot.source)
-        return try decoder.decode([Group].self, from: data).flatMap { $0.matches ?? [] }.map(\.path)
+        let args = ["find", "--json", "--no-lock", "--ignore-case"] + snapshots.flatMap { ["--snapshot", $0.id] }
+        let result = await Shell.run(first.source?.binary ?? Paths.resticWrapper.path,
+                                     (first.source?.options ?? []) + args + [pattern],
+                                     environment: scope.map { ["BM_EXPECTED_SCOPE": $0] } ?? [:])
+        try Task.checkCancellation()
+        // A forgotten snapshot can produce an "Ignoring" warning with exit status zero.
+        // An incomplete listing cannot establish that a file was deleted.
+        guard result.status == 0, lastLine(result.errorOutput) == nil else {
+            throw Failure.command(lastLine(result.errorOutput) ?? "restic exited \(result.status)")
+        }
+        let groups = try decoder.decode([FindGroup].self, from: Data(result.output.utf8))
+        var matches: [String: [FindMatch]] = [:]
+        for group in groups {
+            guard snapshots.contains(where: { $0.id == group.snapshot }) else {
+                throw Failure.command("Unexpected snapshot in search results.")
+            }
+            matches[group.snapshot, default: []].append(contentsOf: group.matches ?? [])
+        }
+        return matches
+    }
+
+    static let findBatchSize = 20
+
+    /// Publish complete batches newest first. A nil result marks an unreadable batch.
+    static func findBatches(pattern: String, in snapshots: [Snapshot],
+                            receive: ([Snapshot], [String: [FindMatch]]?) async -> Bool) async {
+        guard !snapshots.isEmpty, !Task.isCancelled else { return }
+        let scope = snapshots.contains { $0.source == nil } ? Paths.config.scope : nil
+        var pending = snapshots.sorted { $0.time > $1.time }[...]
+        while let first = pending.first, !Task.isCancelled {
+            let batch = Array(pending.prefix(findBatchSize).prefix { $0.source == first.source })
+            pending.removeFirst(batch.count)
+            let matches = try? await findBatch(pattern: pattern, in: batch, scope: first.source == nil ? scope : nil)
+            guard !Task.isCancelled, await receive(batch, matches) else { return }
+        }
+    }
+}
+
+struct SnapshotHit: Identifiable, Sendable {
+    let path: String
+    var snapshots: [Snapshot]
+    let deleted: Bool
+    var id: String { path }
+    var firstSeen: Date { snapshots.last!.time }
+    var lastSeen: Date { snapshots[0].time }
+}
+
+enum SnapshotLookup {
+    static func run(_ query: String, in snapshots: [Snapshot], latestID: String, deletedOnly: Bool = false, limit: Int = 250,
+                    progress: @escaping @MainActor (Int, Int, [SnapshotHit], Bool) -> Void) async {
+        var paths: [String: SnapshotHit] = [:]
+        var checked = 0, failed = 0
+        // Keep the latest path set separate so present-day matches never consume
+        // the Deleted Items budget. A failed or unsearched latest snapshot stays unknown.
+        var latestPaths: Set<String>?
+        await Restic.findBatches(pattern: "*" + Restic.escapeGlob(query) + "*", in: snapshots) { batch, matches in
+            checked += batch.count
+            if let matches {
+                if batch.contains(where: { $0.id == latestID }) {
+                    latestPaths = Set(matches[latestID, default: []].map(\.path))
+                }
+                for snapshot in batch {
+                    for match in matches[snapshot.id, default: []] {
+                        guard !Task.isCancelled else { return false }
+                        let deleted = latestPaths?.contains(match.path) == false
+                        if deletedOnly && !deleted { continue }
+                        if paths[match.path] == nil {
+                            guard paths.count < limit else { continue }
+                            paths[match.path] = SnapshotHit(path: match.path, snapshots: [snapshot], deleted: deleted)
+                        } else if paths[match.path]?.snapshots.last?.id != snapshot.id {
+                            paths[match.path]?.snapshots.append(snapshot)
+                        }
+                    }
+                }
+            } else { failed += batch.count }
+            let results = paths.values.sorted {
+                if $0.deleted != $1.deleted { return $0.deleted }
+                return $0.path.localizedStandardCompare($1.path) == .orderedAscending
+            }
+            await progress(checked, failed, results, paths.count >= limit)
+            return paths.count < limit
+        }
     }
 }
 

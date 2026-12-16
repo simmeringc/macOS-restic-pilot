@@ -80,8 +80,11 @@ extension Restic {
     /// The immediate children of `directory` in a snapshot. `exists` is false when the snapshot
     /// does not contain the folder, which restic reports as an empty listing.
     static func list(_ snapshot: Snapshot, directory: String) async throws -> (exists: Bool, children: [SnapshotNode]) {
+        var directory = directory
+        while directory.count > 1 && directory.hasSuffix("/") { directory.removeLast() }
         let data = try await run(["ls", snapshot.id, directory], source: snapshot.source)
-        var exists = false
+        try Task.checkCancellation()
+        var exists = directory == "/"
         var children: [SnapshotNode] = []
         for line in String(decoding: data, as: UTF8.self).split(separator: "\n") where line.contains("\"message_type\":\"node\"") {
             let node = try decoder.decode(SnapshotNode.self, from: Data(line.utf8))
@@ -93,13 +96,14 @@ extension Restic {
 
     /// Files and bytes under a folder in a snapshot (`ls --recursive`), reported while counting.
     /// Folder listings come from restic's local cache; B2 is only asked for the file list.
-    static func measure(_ snapshot: Snapshot, path: String,
+    static func measure(_ snapshot: Snapshot, path: String, scope: String,
                         progress: @escaping @Sendable (Int, Int64) -> Void) async throws -> (files: Int, bytes: Int64) {
         struct Entry: Decodable { let type: String?; let size: Int64? }
         final class Tally: @unchecked Sendable { var files = 0; var bytes: Int64 = 0 }
         let tally = Tally()
         let result = await Shell.stream(snapshot.source?.binary ?? Paths.resticWrapper.path(percentEncoded: false),
-                                        (snapshot.source?.options ?? []) + ["ls", "--recursive", snapshot.id, path, "--json", "--no-lock"]) { line in
+                                        (snapshot.source?.options ?? []) + ["ls", "--recursive", snapshot.id, path, "--json", "--no-lock"],
+                                        environment: snapshot.source == nil ? ["BM_EXPECTED_SCOPE": scope] : [:]) { line in
             guard line.contains("\"type\":\"file\""),
                   let entry = try? JSONDecoder().decode(Entry.self, from: Data(line.utf8)) else { return }
             tally.files += 1
@@ -126,6 +130,77 @@ extension Restic {
     }
 }
 
+/// Only the last subscriber leaving cancels a shared recursive listing. Never cache
+/// errors or partial counts. Snapshot contents are immutable, so reuse successful totals.
+@MainActor
+final class FolderMeasurements {
+    static let shared = FolderMeasurements()
+    typealias Total = (files: Int, bytes: Int64)
+    private struct Key: Hashable {
+        let scope: String
+        let source: LocalArchive?
+        let snapshotID: String
+        let path: String
+    }
+    private struct Listener {
+        let progress: @MainActor (Int, Int64) -> Void
+        let continuation: CheckedContinuation<Total, Error>
+    }
+    @MainActor private final class Request {
+        var listeners: [UUID: Listener] = [:]
+        var task: Task<Void, Never>?
+    }
+    private var pending: [Key: Request] = [:]
+    private var cache: [Key: Total] = [:]
+
+    func measure(_ snapshot: Snapshot, path: String, scope: String,
+                 progress: @escaping @MainActor (Int, Int64) -> Void = { _, _ in }) async throws -> Total {
+        try Task.checkCancellation()
+        let key = Key(scope: scope, source: snapshot.source, snapshotID: snapshot.id, path: path)
+        if let total = cache[key] { return total }
+        let id = UUID()
+        let total: Total = try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                let request = pending[key] ?? Request()
+                request.listeners[id] = Listener(progress: progress, continuation: continuation)
+                guard pending[key] == nil else { return }
+                pending[key] = request
+                request.task = Task {
+                    let result: Result<Total, Error>
+                    do {
+                        try await Task.sleep(for: .milliseconds(220))
+                        let value = try await Restic.measure(snapshot, path: path, scope: scope) { files, bytes in
+                            Task { @MainActor in
+                                guard self.pending[key] === request else { return }
+                                for listener in request.listeners.values { listener.progress(files, bytes) }
+                            }
+                        }
+                        result = .success(value)
+                    } catch { result = .failure(error) }
+                    guard pending[key] === request else { return }
+                    pending[key] = nil
+                    if case .success(let value) = result {
+                        if cache.count >= 256, let victim = cache.keys.first { cache[victim] = nil }
+                        cache[key] = value
+                    }
+                    for listener in request.listeners.values { listener.continuation.resume(with: result) }
+                }
+            }
+        } onCancel: {
+            Task { @MainActor in
+                guard let request = self.pending[key], let listener = request.listeners.removeValue(forKey: id) else { return }
+                listener.continuation.resume(throwing: CancellationError())
+                if request.listeners.isEmpty {
+                    self.pending[key] = nil
+                    request.task?.cancel()
+                }
+            }
+        }
+        try Task.checkCancellation()
+        return total
+    }
+}
+
 /// The versions of one file across snapshots: each distinct (modified time, size) once, with the
 /// snapshots that hold it.
 struct FileVersion: Identifiable, Hashable {
@@ -138,37 +213,23 @@ struct FileVersion: Identifiable, Hashable {
 }
 
 enum VersionSearch {
-    /// Lists the file's folder in every snapshot, four at a time, newest first. Folder listings come
-    /// from restic's local cache; B2 is only asked for the file list.
     static func run(path: String, in snapshots: [Snapshot],
                     progress: @escaping @MainActor (Int, Int, [FileVersion]) -> Void) async {
-        let directory = (path as NSString).deletingLastPathComponent
-        let name = (path as NSString).lastPathComponent
         var versions: [String: FileVersion] = [:]
         var checked = 0, failed = 0
-        await withTaskGroup(of: (Snapshot, SnapshotNode?, Bool).self) { group in
-            var pending = snapshots.sorted { $0.time > $1.time }[...]
-            func addNext() {
-                guard let snapshot = pending.popFirst() else { return }
-                group.addTask {
-                    guard let nodes = try? await Restic.list(snapshot, directory: directory).children else { return (snapshot, nil, true) }
-                    return (snapshot, nodes.first { $0.name == name && !$0.isDirectory }, false)
+        await Restic.findBatches(pattern: Restic.escapeGlob(path), in: snapshots) { batch, matches in
+            checked += batch.count
+            if let matches {
+                for snapshot in batch {
+                    guard let node = matches[snapshot.id]?.first(where: { $0.path == path && $0.type != "dir" }) else { continue }
+                    guard let modified = node.mtime.flatMap(Restic.parseDate), node.type != nil else { failed += 1; continue }
+                    let version = FileVersion(modified: modified, size: node.size ?? 0, snapshots: [])
+                    versions[version.id, default: version].snapshots.append(snapshot)
                 }
-            }
-            for _ in 0..<4 { addNext() }
-            while let (snapshot, node, unreadable) = await group.next() {
-                if Task.isCancelled { group.cancelAll(); return }
-                checked += 1
-                if unreadable { failed += 1 }
-                if let node {
-                    let key = "\(node.mtime.timeIntervalSince1970)-\(node.size ?? 0)"
-                    versions[key, default: FileVersion(modified: node.mtime, size: node.size ?? 0, snapshots: [])]
-                        .snapshots.append(snapshot)
-                }
-                let sorted = versions.values.sorted { $0.modified > $1.modified }
-                await progress(checked, failed, sorted)
-                addNext()
-            }
+            } else { failed += batch.count }
+            let sorted = versions.values.sorted { $0.modified > $1.modified }
+            await progress(checked, failed, sorted)
+            return true
         }
     }
 }
@@ -180,7 +241,7 @@ final class RestoreJob: Identifiable {
 
     let id = UUID()
     let snapshot: Snapshot
-    private let origin: String
+    let origin: String
     private let statusLogURL: URL
     private let currentScope: @Sendable () -> String
     let directory: String
@@ -261,18 +322,17 @@ final class RestoreJob: Identifiable {
                 if item.isDirectory {
                     let base = (files, bytes)
                     do {
-                        let result = try await Restic.measure(snapshot, path: item.path) { count, size in
-                            // Late updates must not overwrite the final count.
-                            Task { @MainActor in
-                                guard self.phase == .measuring, base.0 + count > self.files else { return }
-                                self.files = base.0 + count; self.bytes = base.1 + size
-                            }
+                        let result = try await FolderMeasurements.shared.measure(snapshot, path: item.path, scope: origin) { count, size in
+                            guard self.phase == .measuring, base.0 + count > self.files else { return }
+                            self.files = base.0 + count
+                            self.bytes = base.1 + size
                         }
                         files += result.files
                         bytes += result.bytes
                     } catch is CancellationError {
                         return
                     } catch {
+                        guard !Task.isCancelled else { return }
                         phase = .failed("Couldn't measure \(item.name): \(error.localizedDescription)")
                         return
                     }
@@ -401,6 +461,59 @@ final class RestoreJob: Identifiable {
             phase = .failed(reason)
             record("FAIL", reason)
         }
+    }
+}
+
+struct RecentRestore: Identifiable {
+    let id: String
+    let scope: String
+    let date: Date
+    let summary: String
+    let destination: URL?
+
+    @MainActor init?(job: RestoreJob) {
+        guard job.phase == .finished, let finished = job.finishedAt else { return nil }
+        id = job.id.uuidString
+        scope = job.origin
+        date = finished
+        summary = "\(job.title) · \(job.snapshot.shortID)" + (job.errors.isEmpty ? "" : " · Finished with issues")
+        destination = job.destination
+    }
+
+    private init(record: RunRecord, scope: String, home: URL) {
+        id = record.id
+        self.scope = scope
+        date = record.date
+        summary = record.summary
+        // The delimiter is the byte count and duration. Folder names may contain double spaces.
+        guard record.outcome != .fail,
+              let start = record.detail.range(of: " to "),
+              let end = record.detail.range(of: #"  [0-9]+ bytes  [0-9]+s(?:  "|$)"#, options: .regularExpression,
+                                            range: start.upperBound..<record.detail.endIndex) else {
+            destination = nil
+            return
+        }
+        let path = String(record.detail[start.upperBound..<end.lowerBound])
+        if path.hasPrefix("~/") { destination = home.appending(path: String(path.dropFirst(2))) }
+        else if path.hasPrefix("/") { destination = URL(filePath: path) }
+        else { destination = nil }
+    }
+
+    var available: Bool {
+        guard let destination else { return false }
+        var directory: ObjCBool = false
+        return FileManager.default.fileExists(atPath: destination.path, isDirectory: &directory) && directory.boolValue
+    }
+
+    static func entries(runs: [RunRecord], session: [RecentRestore], scope: String, home: URL = Paths.home) -> [RecentRestore] {
+        let current = session.filter { $0.scope == scope }
+        let logged = runs.filter { $0.kind == .restore }.map { RecentRestore(record: $0, scope: scope, home: home) }
+        let unique = logged.filter { entry in
+            !current.contains { live in
+                live.destination?.path == entry.destination?.path && abs(live.date.timeIntervalSince(entry.date)) < 60
+            }
+        }
+        return Array((current + unique).sorted { $0.date > $1.date }.prefix(20))
     }
 }
 

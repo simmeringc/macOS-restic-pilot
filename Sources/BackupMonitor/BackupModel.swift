@@ -122,6 +122,9 @@ final class BackupModel {
     var requestedSection: SidebarItem?
     var activityDay: Date?
     var revealPath: String?
+    var requestedSnapshotID: Snapshot.ID?
+    var restoreScope: String { paths.scope }
+    var recentRestores: [RecentRestore] = []
     var recoveryRunning = false
     var recoveryMessage: String?
     var attentionSection: SidebarItem {
@@ -136,7 +139,13 @@ final class BackupModel {
     /// setup is run again from Schedule.
     var setupActive: Bool
     /// The restore shown in the Restore sheet. Kept here so it survives leaving the section.
-    var restoreJob: RestoreJob?
+    var restoreJob: RestoreJob? {
+        didSet {
+            if let oldValue, let entry = RecentRestore(job: oldValue) {
+                recentRestores = [entry] + recentRestores.prefix(19)
+            }
+        }
+    }
 
     // Repository data from restic (slower; refreshed every 10 minutes and after each backup).
     private(set) var inventory: [Snapshot] = []

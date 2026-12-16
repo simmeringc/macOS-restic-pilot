@@ -40,6 +40,21 @@ struct SnapshotsView: View {
             }
             .width(min: 60, ideal: 80)
         }
+        .safeAreaInset(edge: .top, spacing: 0) {
+            if let error = model.repoError, !model.snapshots.isEmpty {
+                HStack {
+                    Label {
+                        VStack(alignment: .leading, spacing: 2) {
+                            let stamp = model.repositoryLoadedAt?.formatted(date: .abbreviated, time: .standard) ?? "unknown"
+                            Text("Scheduled repository refresh failed · Last confirmed \(stamp)")
+                            Text(error).lineLimit(1).truncationMode(.middle).font(.caption).foregroundStyle(.secondary).help(error)
+                        }
+                    } icon: { Image(systemName: "exclamationmark.triangle").foregroundStyle(.orange) }
+                    Spacer()
+                    Button("Retry") { Task { await model.loadRepository() } }.disabled(model.loadingRepository)
+                }.padding(10).background(.bar)
+            }
+        }
         .overlay { RepositoryStatusOverlay(isEmpty: model.snapshots.isEmpty) }
         .inspector(isPresented: .constant(selected != nil)) {
             if let selected {
@@ -63,6 +78,7 @@ struct SnapshotsView: View {
 
 /// The inspector: summary numbers plus the list of changed files versus the previous snapshot.
 private struct SnapshotDetail: View {
+    @Environment(BackupModel.self) private var model
     let snapshot: Snapshot
     let previous: Snapshot?
     @State private var changes: [DiffChange] = []
@@ -73,6 +89,7 @@ private struct SnapshotDetail: View {
     var body: some View {
         List {
             Section(snapshot.tags?.contains("initial") == true ? "Snapshot \(snapshot.shortID) · first full backup" : "Snapshot \(snapshot.shortID)") {
+                Button("Browse this snapshot") { browse(snapshot) }
                 LabeledContent("Taken", value: snapshot.time.formatted(date: .abbreviated, time: .standard))
                 if let summary = snapshot.summary {
                     LabeledContent("Duration", value: Format.duration(summary.duration))
@@ -89,7 +106,7 @@ private struct SnapshotDetail: View {
             }
             Section(previous.map { "Changes since \($0.shortID)" } ?? "Changes") {
                 if previous == nil {
-                    Text("This is the first snapshot.").foregroundStyle(.secondary)
+                    Text("No earlier snapshot is available for comparison or recovery before deletion.").foregroundStyle(.secondary)
                 } else if loading {
                     HStack { ProgressView().controlSize(.small); Text("Comparing…").foregroundStyle(.secondary) }
                 } else if let error {
@@ -105,12 +122,30 @@ private struct SnapshotDetail: View {
                             Text(change.modifier).font(.body.monospaced()).foregroundStyle(tint(change)).frame(width: 14)
                             Text((change.path as NSString).abbreviatingWithTildeInPath)
                                 .lineLimit(1).truncationMode(.head).help(change.path)
+                            Spacer(minLength: 0)
+                            Menu {
+                                Button("Browse this snapshot") { browse(snapshot) }
+                                if let target = change.restoreSource(current: snapshot, previous: previous) {
+                                    Button(change.modifier == "-" ? "Restore before deletion" : "Restore this version") {
+                                        browse(target, path: change.path)
+                                    }
+                                } else {
+                                    Button("Restore before deletion (earlier snapshot unavailable)") {}.disabled(true)
+                                }
+                            } label: { Label("Actions for \(change.path)", systemImage: "ellipsis.circle") }
+                                .labelStyle(.iconOnly).menuStyle(.borderlessButton).fixedSize()
                         }
                     }
                 }
             }
         }
         .task { await load() }
+    }
+
+    private func browse(_ source: Snapshot, path: String? = nil) {
+        model.requestedSnapshotID = source.id
+        model.revealPath = path
+        model.requestedSection = .restore
     }
 
     private func tint(_ change: DiffChange) -> Color {
@@ -133,6 +168,12 @@ private struct SnapshotDetail: View {
             self.error = error.localizedDescription
         }
         loading = false
+    }
+}
+
+extension DiffChange {
+    func restoreSource(current: Snapshot, previous: Snapshot?) -> Snapshot? {
+        modifier == "-" ? previous : current
     }
 }
 
