@@ -54,3 +54,47 @@ import Testing
         #expect(B2Caps.remainingDownload(runs: runs, storedBytes: nil, capBytes: 1_000, now: now) == 0)
     }
 }
+
+extension B2CapMath {
+    @Test func invalidCapsAndExtremeConversionsStayInBounds() {
+        for invalid in [Double.nan, .infinity, -.infinity, -1, 0] {
+            #expect(B2Caps.clampedCap(invalid, perByte: 1) == 0)
+            #expect(B2Caps.capBytes(dollars: invalid, perByte: 1) == 0)
+            #expect(B2Caps.capBytes(dollars: 1, perByte: invalid) == 0)
+        }
+        for rate in [B2Caps.downloadPerByte, B2Caps.storagePerByte, 1, Double.leastNonzeroMagnitude] {
+            let limit = B2Caps.clampedCap(.greatestFiniteMagnitude, perByte: rate)
+            #expect(limit.isFinite && limit > 0)
+            #expect(B2Caps.capBytes(dollars: .greatestFiniteMagnitude, perByte: rate) == .max)
+        }
+        #expect(B2Caps.capBytes(dollars: Double(Int64.max), perByte: 1) == .max)
+    }
+
+    @Test func sampleUnitsAndPartitionNumbers() {
+        for (sample, bytes) in ["0.5%": Int64(500), "10%": 10_000, "1/20": 5_000, "17/20": 5_000,
+                                "8": 8, "8B": 8, "1K": 1024, "500M": 100_000, "invalid": 0, "1/0": 0] {
+            #expect(B2Caps.checkBytes(subset: sample, storedBytes: 100_000) == bytes)
+        }
+        #expect(B2Caps.checkBytes(subset: "500M", storedBytes: nil) == 500 << 20)
+        #expect(B2Caps.checkBytes(subset: "2G", storedBytes: .max) == 2 << 30)
+        #expect(B2Caps.checkBytes(subset: "1T", storedBytes: .max) == 1 << 40)
+        #expect(B2Caps.checkBytes(subset: "100%", storedBytes: .max) == .max)
+        #expect(B2Caps.checkBytes(subset: "9223372036854775807T", storedBytes: .max) == .max)
+    }
+
+    @Test func recordedSampleOverridesFallbackAndFailuresAreSkipped() {
+        var check = run(.check, at: now)
+        check.checkSubset = "20%"
+        let failed = RunRecord(id: "failure", date: now, outcome: .fail, kind: .check, detail: "check 80%", checkSubset: "80%")
+        let runs = [check, failed, run(.check, at: now)]
+        #expect(B2Caps.downloadedToday(runs: runs, storedBytes: 1000, now: now, defaultCheckSubset: "10%") == 300)
+        #expect(B2Caps.remainingDownload(runs: runs, storedBytes: 1000, capBytes: 900, now: now, defaultCheckSubset: "10%") == 600)
+        #expect(B2Caps.downloadedToday(runs: runs, storedBytes: 1000, now: now) == 250)
+    }
+
+    @Test func downloadTotalsSaturateAndIgnoreNegativeSizes() {
+        let runs = [run(.restore, at: now, bytes: .max), run(.preview, at: now, bytes: 30), run(.restoreTest, at: now, bytes: .min)]
+        #expect(B2Caps.downloadedToday(runs: runs, storedBytes: nil, now: now) == .max)
+        #expect(B2Caps.remainingDownload(runs: runs, storedBytes: nil, capBytes: .min, now: now) == 0)
+    }
+}

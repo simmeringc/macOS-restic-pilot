@@ -17,7 +17,7 @@ import Foundation
 ///   2026-10-07 18:12 OK   restore test  3 files matched  1821732 bytes  15s
 ///   2026-10-07 18:30 OK   restore 2 items from c3b67e1c to ~/Downloads/2026-10-07_restore-c3b67e1c  2408827 bytes  3s
 /// Older lines record "+<n> MB" instead of bytes; both are read.
-struct RunRecord: Identifiable, Hashable {
+struct RunRecord: Identifiable, Hashable, Sendable {
     enum Outcome: String {
         case ok = "OK", fail = "FAIL", skip = "SKIP", warn = "WARN", start = "START", alert = "ALERT", info = "INFO"
     }
@@ -30,6 +30,7 @@ struct RunRecord: Identifiable, Hashable {
     let outcome: Outcome
     let kind: Kind
     let detail: String
+    var checkSubset: String? = nil
     var snapshot: String?
     var newFiles: Int?
     var changedFiles: Int?
@@ -50,7 +51,7 @@ struct RunRecord: Identifiable, Hashable {
     }
 
     /// The expensive part, cached by the model until status.log changes.
-    static func parseLines(_ text: String) -> [RunRecord] {
+    static func parseLines(_ text: String, startingIndex: Int = 0) -> [RunRecord] {
         let formatter = DateFormatter()
         formatter.locale = Locale(identifier: "en_US_POSIX")
         formatter.dateFormat = "yyyy-MM-dd HH:mm"
@@ -62,7 +63,7 @@ struct RunRecord: Identifiable, Hashable {
             let word = rest.split(separator: " ", maxSplits: 1).first.map(String.init) ?? ""
             guard let outcome = Outcome(rawValue: word) else { continue }
             let detail = rest.dropFirst(word.count).trimmingCharacters(in: .whitespaces)
-            var record = RunRecord(id: "line-\(index)", date: date, outcome: outcome,
+            var record = RunRecord(id: "line-\(startingIndex + index)", date: date, outcome: outcome,
                                    kind: kind(of: detail, outcome: outcome), detail: detail)
             record.fillNumbers()
             records.append(record)
@@ -121,6 +122,11 @@ struct RunRecord: Identifiable, Hashable {
         }
         duration = capture("duration").flatMap(Double.init)
         switch kind {
+        case .check:
+            let words = detail.split(maxSplits: 2, whereSeparator: \.isWhitespace)
+            if words.count >= 2, words[0] == "check", CheckSubset(String(words[1])) != nil {
+                checkSubset = String(words[1])
+            }
         case .configs: count = capture("mirrored").flatMap(Int.init)
         case .cleanup: count = capture("removed").flatMap(Int.init)
         case .other where outcome == .info: count = capture("unlocked").flatMap(Int.init)
@@ -195,7 +201,8 @@ struct RunRecord: Identifiable, Hashable {
             if detail.hasPrefix("prune") { return "Compacted repository" }
             return count.map { $0 == 0 ? "No snapshots to remove" : "Removed \($0) old snapshot\($0 == 1 ? "" : "s")" } ?? "Old snapshots removed"
         case (.check, .ok):
-            return "Downloaded 5% of the backup and verified it"
+            guard let checkSubset else { return "Verified backup integrity" }
+            return "Verified backup integrity using sample \(checkSubset)"
         case (.backup, .fail):
             let reason = quoted ?? "unknown error"
             return "Failed: \(reason)" + (exitCode.map { " (exit \($0))" } ?? "")
@@ -273,4 +280,27 @@ struct RunRecord: Identifiable, Hashable {
 
     /// Hidden from the Activity table by default: each START is shown through its result row.
     var isBookkeeping: Bool { outcome == .start || kind == .size }
+}
+
+/// restic reads either a random percentage, one numbered partition, or a byte budget.
+enum CheckSubset: Equatable, Sendable {
+    case percent(Double)
+    case partition(Int64, of: Int64)
+    case bytes(Int64)
+
+    init?(_ text: String) {
+        if let match = text.wholeMatch(of: /([0-9]+(?:\.[0-9]+)?)%/),
+           let percent = Double(match.1), percent > 0, percent <= 100 {
+            self = .percent(percent)
+        } else if let match = text.wholeMatch(of: /([0-9]+)\/([0-9]+)/),
+                  let part = Int64(match.1), let count = Int64(match.2), part > 0, part <= count {
+            self = .partition(part, of: count)
+        } else if let match = text.uppercased().wholeMatch(of: /([0-9]+)([BKMGT]?)/),
+                  let count = Int64(match.1), count > 0 {
+            let units: [Substring: Int64] = ["": 1, "B": 1, "K": 1 << 10, "M": 1 << 20, "G": 1 << 30, "T": 1 << 40]
+            guard let scale = units[match.2] else { return nil }
+            let (bytes, overflow) = count.multipliedReportingOverflow(by: scale)
+            self = .bytes(overflow ? .max : bytes)
+        } else { return nil }
+    }
 }

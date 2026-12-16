@@ -9,6 +9,32 @@ import Testing
         try #require(RunRecord.parseLines(line).first)
     }
 
+    @Test func checkSamplesComeOnlyFromTheSubsetToken() throws {
+        for subset in ["5%", "10%", "0.5%", "1/20", "500M", "32B", "1000"] {
+            let run = try parse("2026-10-07 15:03 OK check \(subset)  790s")
+            #expect(run.checkSubset == subset && run.duration == 790)
+            #expect(run.summary.contains(subset))
+        }
+        for tail in ["", "790s", #""bad 5%""#, "0/0", "11/10", "101%", "1.2.3%", "-1M"] {
+            let run = try parse("2026-10-07 15:03 OK check \(tail)")
+            #expect(run.checkSubset == nil && run.summary == "Verified backup integrity")
+        }
+        let failure = try parse(#"2026-10-07 15:03 FAIL check 10% "error 42%""#)
+        #expect(failure.checkSubset == "10%")
+    }
+
+    @Test func incrementalParsingKeepsLineNumbersAndHeartbeatKind() async {
+        let lines = """
+            2026-10-07 15:03 OK check 2/20 9s
+            invalid
+            2026-10-07 15:04 WARN heartbeat delivery failed
+            """
+        let runs = await Task.detached { RunRecord.parseLines(lines, startingIndex: 7) }.value
+        #expect(runs.map(\.id) == ["line-7", "line-9"])
+        #expect(runs.last?.kind == .other && runs.last?.detail == "heartbeat delivery failed")
+        #expect(RunRecord.parseLines(lines).first?.id == "line-0")
+    }
+
     @Test func backupSucceeded() throws {
         let run = try parse("2026-10-07 15:02 OK   snapshot c3b67e1c  0 new, 18 changed  +72522 bytes  112s")
         #expect(run.kind == .backup && run.outcome == .ok)
@@ -205,7 +231,7 @@ import Testing
         var old = RunRecord(id: "b", date: yesterday, outcome: .ok, kind: .restore, detail: "")
         old.repositoryBytes = 5_000
         let check = RunRecord(id: "c", date: today, outcome: .ok, kind: .check, detail: "")
-        #expect(B2Caps.downloadedToday(runs: [restore, old, check], storedBytes: 2_000_000) == 1_000 + 100_000)
+        #expect(B2Caps.downloadedToday(runs: [restore, old, check], storedBytes: 2_000_000, now: today) == 1_000 + 100_000)
     }
 }
 

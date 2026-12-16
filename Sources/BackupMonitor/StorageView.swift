@@ -1,7 +1,7 @@
 import Charts
 import SwiftUI
 
-/// What the backup occupies in B2, what it costs, and how it grows.
+/// Repository storage and growth, with optional B2 estimates.
 struct StorageView: View {
     @Environment(BackupModel.self) private var model
 
@@ -15,9 +15,11 @@ struct StorageView: View {
                 LazyVGrid(columns: [GridItem(.flexible(), spacing: 16), GridItem(.flexible(), spacing: 16)], spacing: 16) {
                     StatCard(title: "Repository size", value: Format.bytes(model.stats?.totalSize),
                              detail: compression, symbol: "externaldrive.badge.icloud")
-                    if Paths.config.isBackblaze { StatCard(title: "Estimated cost", value: cost,
-                             detail: "At $\(String(format: "%.2f", Self.pricePerTBMonth))/TB/month, plus deleted data B2 keeps 90 days",
-                             symbol: "dollarsign.circle") }
+                    if Paths.config.isBackblaze {
+                        let items = Audit.currentItems(model.auditItems, fingerprint: Audit.fingerprint(for: Paths.config))
+                        StatCard(title: "Estimated cost", value: cost, detail: Self.costDetail(items: items),
+                                 symbol: "dollarsign.circle")
+                    }
                     StatCard(title: "Snapshots", value: snapshotCount,
                              detail: Paths.config.retention.capitalizedFirst, symbol: "square.stack.3d.up")
                     StatCard(title: "Free on this Mac", value: Format.bytes(model.diskFree),
@@ -66,6 +68,12 @@ struct StorageView: View {
         guard let stats = model.stats else { return " " }
         if stats.totalSize == 0 && stats.totalUncompressedSize == 0 { return "No data stored" }
         return "\(Format.bytes(stats.totalUncompressedSize)) before compression (−\(String(format: "%.1f", stats.compressionSpaceSaving))%)"
+    }
+
+    nonisolated static func costDetail(items: [AuditItem]) -> String {
+        let price = String(format: "%.2f", B2Caps.storagePerTBMonth)
+        let period = Audit.verifiedLifecycleDays(in: items).map { "\($0) day\($0 == 1 ? "" : "s")" } ?? "Unverified"
+        return "$\(price)/TB/month before hidden versions. Hidden version retention · \(period)"
     }
 
     private var cost: String {

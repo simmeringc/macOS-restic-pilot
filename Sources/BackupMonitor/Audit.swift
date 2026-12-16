@@ -1,43 +1,120 @@
+import CryptoKit
 import Foundation
 import UserNotifications
 
 /// One line of the Security audit: a claim about the setup and whether it held when checked.
-struct AuditItem: Identifiable {
-    enum Status { case pass, fail, warn }
+struct AuditItem: Identifiable, Sendable {
+    enum Status: Sendable { case pass, fail, warn }
+    enum EvidenceKind: String, Equatable, Sendable {
+        case verified = "Verified"
+        case selfReported = "Self-reported"
+        case unverified = "Unverified"
+        case needsAttention = "Needs attention"
+    }
     let id: String
     let title: String
     let status: Status
     let detail: String
+    let evidence: EvidenceKind
+    let checkedAt: Date
+    let lifecycleDays: Int?
+    fileprivate(set) var configurationFingerprint: String?
+
+    init(id: String, title: String, status: Status, detail: String, evidence: EvidenceKind? = nil,
+         checkedAt: Date = .now, lifecycleDays: Int? = nil) {
+        self.id = id
+        self.title = title
+        self.status = status
+        self.detail = detail
+        self.evidence = evidence ?? (status == .pass ? .verified : status == .fail ? .needsAttention : .unverified)
+        self.checkedAt = checkedAt
+        self.lifecycleDays = lifecycleDays
+    }
 }
 
 /// Live checks of the protections around the backups.
 /// Nothing here changes anything; secrets are read only to ask B2 what the key may do.
 enum Audit {
+    /// Only configuration references participate. Never read credentials to invalidate the cache.
+    static func fingerprint(for config: BackupConfig, configDir: URL = Paths.configDir) -> String {
+        let fields: [String?] = [
+            config.scope, config.resticBinary, config.keychainRepoPassword, config.keychainKeyID, config.keychainKey,
+            config.passwordFile, config.b2KeyName, config.passwordManager, config.checkSubset,
+            String(config.restoreTestFiles), String(heartbeatEnabled(config, configDir: configDir))
+        ]
+        let encoded = fields.map { field in field.map { "\($0.utf8.count):\($0)" } ?? "-" }.joined()
+        return Data(SHA256.hash(data: Data(encoded.utf8))).base64EncodedString()
+    }
+
+    private static func heartbeatEnabled(_ config: BackupConfig, configDir: URL) -> Bool {
+        FileManager.default.fileExists(atPath: configDir.appending(path: "enable-heartbeat-" + config.scope).path(percentEncoded: false))
+    }
+
     static func run(lastBackup: RunRecord?, latestSnapshot: Snapshot?) async -> [AuditItem] {
-        async let key = b2Checks()
+        let config = Paths.config
+        let fingerprint = fingerprint(for: config)
+        async let key = b2Checks(config: config)
+        async let vault = Shell.run("/usr/bin/fdesetup", ["status"])
         // Homebrew's brew sits next to the restic it installed.
-        let brew = URL(filePath: Paths.config.resticBinary).deletingLastPathComponent().appending(path: "brew").path(percentEncoded: false)
+        let brew = URL(filePath: config.resticBinary).deletingLastPathComponent().appending(path: "brew").path(percentEncoded: false)
         async let pinned = Shell.run(brew, ["list", "--pinned"])
         async let version = Restic.version()
-        async let keychain = keychainCheck()
+        async let keychain = keychainCheck(config: config)
         async let notifications = notificationCheck()
         var items = await key
         items.append(fullDiskAccess(lastBackup: lastBackup, latestSnapshot: latestSnapshot))
-        let pinnedList = await pinned.output.split(separator: "\n").map(String.init)
+        let result = await vault
+        items.append(fileVaultItem(output: result.output, status: result.status, checkedAt: .now))
+        if let offline = offlineItem(config.passwordManager) { items.append(offline) }
+        let pinResult = await pinned
+        let isPinned = pinResult.status == 0 && pinResult.output.split(separator: "\n").contains("restic")
         let resticVersion = await version
-        items.append(AuditItem(id: "pinned", title: "restic is pinned in Homebrew",
-                               status: pinnedList.contains("restic") ? .pass : .warn,
-                               detail: pinnedList.contains("restic")
+        items.append(AuditItem(id: "pinned", title: "Homebrew version pin",
+                               status: isPinned ? .pass : .warn,
+                               detail: pinResult.status != 0 ? "Could not read pinned packages from Homebrew." : isPinned
                                    ? "restic \(resticVersion). Upgrades are deliberate: wait 14 days, re-grant Full Disk Access."
                                    : "restic \(resticVersion) can be upgraded by a plain `brew upgrade`. Run `brew pin restic`."))
         if let rules = toolAccessRules() { items.append(rules) }
         items.append(await keychain)
         items.append(await notifications)
-        if FileManager.default.fileExists(atPath: Paths.configDir.appending(path: "enable-heartbeat-" + Paths.config.scope).path) {
+        if heartbeatEnabled(config, configDir: Paths.configDir) {
             items.append(AuditItem(id: "offmac", title: "External check-ins enabled", status: .warn,
                                    detail: "Confirm delivery in Activity and verify the missed check-in policy with your provider."))
         } else { items.append(offMacAlerts) }
-        return items
+        guard !Task.isCancelled, fingerprint == Self.fingerprint(for: Paths.config) else { return [] }
+        return stamped(items, fingerprint: fingerprint)
+    }
+
+    static func stamped(_ items: [AuditItem], fingerprint: String) -> [AuditItem] {
+        items.map { item in
+            var result = item
+            result.configurationFingerprint = fingerprint
+            return result
+        }
+    }
+
+    /// Keep old checks out of both screens while an edit or a new audit is in flight.
+    static func currentItems(_ items: [AuditItem], fingerprint: String) -> [AuditItem] {
+        items.filter { $0.configurationFingerprint == fingerprint }
+    }
+
+    static func offlineItem(_ name: String?) -> AuditItem? {
+        guard let name else { return nil }
+        return AuditItem(id: "offline", title: "Offline recovery copy", status: .warn,
+                         detail: "Settings name \(name). Confirm you can access the recovery details from another device.",
+                         evidence: .selfReported)
+    }
+
+    static func fileVaultItem(output: String, status: Int32, checkedAt: Date) -> AuditItem {
+        let state = status == 0 ? output.trimmingCharacters(in: .whitespacesAndNewlines) : ""
+        let result: AuditItem.Status = switch state {
+        case "FileVault is On.": .pass
+        case "FileVault is Off.": .fail
+        default: .warn
+        }
+        return AuditItem(id: "filevault", title: "FileVault", status: result,
+                         detail: result == .warn ? "Could not confirm disk encryption on this Mac." : state,
+                         checkedAt: checkedAt)
     }
 
     // MARK: B2 key and bucket
@@ -58,8 +135,7 @@ enum Audit {
         let buckets: [Bucket]
     }
 
-    private static func b2Checks() async -> [AuditItem] {
-        let config = Paths.config
+    private static func b2Checks(config: BackupConfig) async -> [AuditItem] {
         // The B2 API is only for Backblaze repositories. For any other storage the key in Keychain
         // belongs to another provider and must never be sent to Backblaze.
         guard config.isBackblaze else { return [] }
@@ -73,65 +149,99 @@ enum Audit {
             let (data, _) = try await URLSession.shared.data(for: request)
             let auth = try JSONDecoder().decode(Authorization.self, from: data)
             let caps = Set(auth.apiInfo.storageApi.allowed.capabilities)
-            let buckets = auth.apiInfo.storageApi.allowed.buckets?.compactMap(\.name) ?? []
+            let buckets = auth.apiInfo.storageApi.allowed.buckets
+            let limited = buckets?.count == 1 && buckets?.first?.name != nil && buckets?.first?.name == config.bucket
             var items = [
-                AuditItem(id: "nodelete", title: "The backup key cannot delete",
-                          status: caps.contains("deleteFiles") ? .fail : .pass,
-                          detail: "Allowed: \(caps.sorted().joined(separator: ", ")). Deletes become 'hide', which B2 keeps for the lifecycle period."),
-                AuditItem(id: "scope", title: "The backup key is limited to one bucket",
-                          status: config.bucket.map { buckets == [$0] } == true ? .pass : .fail,
-                          detail: buckets.isEmpty ? "The key works on every bucket." : "Only: \(buckets.joined(separator: ", ")).")
+                deletionItem(capabilities: caps),
+                AuditItem(id: "scope", title: "Backup key scope", status: limited ? .pass : .fail,
+                          detail: limited ? "Limited to this bucket." : "Could not confirm a restriction to this bucket alone.")
             ]
-            items.append(await lifecycleCheck(auth: auth))
+            items += await lifecycleCheck(auth: auth, bucketName: config.bucket)
             return items
         } catch {
             return [AuditItem(id: "b2", title: "Backup key", status: .warn, detail: "Could not reach B2: \(error.localizedDescription)")]
         }
     }
 
-    private static func lifecycleCheck(auth: Authorization) async -> AuditItem {
+    static func deletionItem(capabilities: Set<String>) -> AuditItem {
+        let canDelete = capabilities.contains("deleteFiles")
+        return AuditItem(id: "nodelete", title: "File deletion permission", status: canDelete ? .fail : .pass,
+                         detail: canDelete ? "The B2 key has permission to delete file versions."
+                             : "B2 did not grant this key permission to delete file versions. It may still hide files.")
+    }
+
+    static func verifiedLifecycleDays(in items: [AuditItem]) -> Int? {
+        items.first { $0.id == "lifecycle" && $0.evidence == .verified }?.lifecycleDays
+    }
+
+    private static func lifecycleCheck(auth: Authorization, bucketName: String?) async -> [AuditItem] {
+        let unavailable = AuditItem(id: "lifecycle", title: "Hidden data retention", status: .warn,
+                                    detail: "Could not read this bucket’s settings.")
+        guard let bucketName, let url = URL(string: auth.apiInfo.storageApi.apiUrl + "/b2api/v4/b2_list_buckets") else {
+            return [unavailable]
+        }
         do {
-            var request = URLRequest(url: URL(string: auth.apiInfo.storageApi.apiUrl + "/b2api/v4/b2_list_buckets")!)
+            var request = URLRequest(url: url)
             request.httpMethod = "POST"
             request.setValue(auth.authorizationToken, forHTTPHeaderField: "Authorization")
-            request.httpBody = try JSONSerialization.data(withJSONObject: ["accountId": auth.accountId, "bucketName": Paths.bucket])
+            request.httpBody = try JSONSerialization.data(withJSONObject: ["accountId": auth.accountId, "bucketName": bucketName])
             let (data, _) = try await URLSession.shared.data(for: request)
             let list = try JSONDecoder().decode(BucketList.self, from: data)
-            guard let bucket = list.buckets.first else {
-                return AuditItem(id: "lifecycle", title: "Hidden data kept 90 days", status: .warn, detail: "Bucket not found.")
-            }
-            let days = bucket.lifecycleRules.first { $0.fileNamePrefix.isEmpty }?.daysFromHidingToDeleting
-            let privateBucket = bucket.bucketType == "allPrivate"
-            return AuditItem(id: "lifecycle", title: "Hidden data kept \(days.map { "\($0)" } ?? "?") days, bucket private",
-                             status: (days ?? 0) >= 90 && privateBucket ? .pass : .warn,
-                             detail: "Lifecycle: \(days.map { "\($0) days from hide to delete" } ?? "no whole-bucket rule"). Bucket type: \(bucket.bucketType).")
+            guard let bucket = list.buckets.first(where: { $0.bucketName == bucketName }) else { return [unavailable] }
+            let privacy = AuditItem(id: "privacy", title: "Bucket privacy",
+                                    status: bucket.bucketType == "allPrivate" ? .pass : .fail,
+                                    detail: "B2 reported \(bucket.bucketType).")
+            // Prefix-specific rules can override a default. Don't promise one period in that case.
+            let rule = bucket.lifecycleRules.count == 1 ? bucket.lifecycleRules.first : nil
+            return [privacy, lifecycleItem(days: rule?.fileNamePrefix == "" ? rule?.daysFromHidingToDeleting : nil)]
         } catch {
-            return AuditItem(id: "lifecycle", title: "Hidden data retention", status: .warn, detail: "Could not read bucket settings: \(error.localizedDescription)")
+            return [unavailable]
         }
+    }
+
+    static func lifecycleItem(days: Int?) -> AuditItem {
+        let title = "Hidden data retention"
+        guard let days, days > 0 else {
+            return AuditItem(id: "lifecycle", title: title, status: .warn,
+                             detail: "No single retention period could be confirmed for the whole bucket.")
+        }
+        let short = days < 90
+        let period = "\(days) day\(days == 1 ? "" : "s")"
+        return AuditItem(id: "lifecycle", title: title, status: short ? .warn : .pass,
+                         detail: "B2 schedules hidden versions for deletion after \(period)."
+                             + (short ? " Review this short recovery window." : ""),
+                         evidence: .verified, lifecycleDays: days)
     }
 
     // MARK: Local checks
 
-    private static func fullDiskAccess(lastBackup: RunRecord?, latestSnapshot: Snapshot?) -> AuditItem {
-        let title = "restic can read protected folders"
-        if lastBackup.map(blockedByPrivacy) == true || lastBackup?.detail.contains("exit 3") == true {
+    static func fullDiskAccess(lastBackup: RunRecord?, latestSnapshot: Snapshot?, home: URL = Paths.home) -> AuditItem {
+        let title = "Protected folders in the snapshot"
+        if let run = lastBackup, blockedByPrivacy(run) || run.detail.lowercased().contains("operation not permitted")
+            || run.detail == "exit 3" || run.detail.hasPrefix("exit 3 ") {
             return AuditItem(id: "fda", title: title, status: .fail,
-                             detail: "The last backup couldn't read some files. Re-grant Full Disk Access to restic's current Homebrew path.")
+                             detail: "The last backup reported a read problem. Check Activity and Full Disk Access for restic.")
         }
-        guard let latestSnapshot, readsProtectedFolders(latestSnapshot.paths) else {
+        guard let snapshot = latestSnapshot, let run = lastBackup, run.snapshot == snapshot.shortID,
+              run.outcome == .ok || run.onlyVanishedFiles else {
             return AuditItem(id: "fda", title: title, status: .warn,
-                             detail: "Not verified yet: no finished snapshot includes Desktop, Documents, Downloads or Photos.")
+                             detail: "No matching successful backup and snapshot to check. Review Full Disk Access in System Settings.")
+        }
+        let names = protectedRoots(snapshot.paths, home: home)
+        guard !names.isEmpty else {
+            return AuditItem(id: "fda", title: title, status: .warn,
+                             detail: "Snapshot \(snapshot.shortID) lists no protected folder roots.")
         }
         return AuditItem(id: "fda", title: title, status: .pass,
-                         detail: "Snapshot \(latestSnapshot.shortID) read Desktop, Documents, Downloads and Photos without macOS privacy errors.")
+                         detail: "Snapshot \(snapshot.shortID) lists \(names.formatted(.list(type: .and))). This confirms the roots only. Full Disk Access and individual files are unverified.")
     }
 
-    /// Every alert comes from this Mac: if it is off, dead or asleep, or the app has quit, nothing
-    /// says that backups stopped. Nothing is set up off the Mac yet, so this stays a warning.
-    static let offMacAlerts = AuditItem(
-        id: "offmac", title: "No off-Mac alerts", status: .warn,
-        detail: "If this Mac is off, dead or asleep, or Restic Pilot has quit, nobody is told that backups stopped. "
-            + "Fix: have the backup ping an external heartbeat (e.g. Healthchecks.io) after each run, which emails you when pings stop.")
+    static var offMacAlerts: AuditItem {
+        AuditItem(id: "offmac", title: "No off-Mac alerts", status: .warn,
+                  detail: "This Mac cannot report missed backups while asleep or offline. "
+                      + "Fix: enable external check-ins and set up missed check-in alerts with your provider.",
+                  evidence: .needsAttention)
+    }
 
     /// A saved-but-incomplete backup that Full Disk Access might explain: a macOS privacy block
     /// ("operation not permitted") or no logged reason. The backup script logs a privacy error as
@@ -145,12 +255,18 @@ enum Audit {
         return detail[named.upperBound...].hasPrefix("see ")   // "see <log>": no reason was captured
     }
 
-    /// Whether a snapshot of these paths had to read Desktop (and the other protected folders):
-    /// it lists Desktop itself or the whole home folder.
+    /// A listed home folder does not establish which children were included.
+    static func protectedRoots(_ paths: [String], home: URL) -> [String] {
+        func normalize(_ path: String) -> String { path.hasSuffix("/") ? String(path.dropLast()) : path }
+        let root = normalize(home.path(percentEncoded: false))
+        let listed = Set(paths.map(normalize))
+        var names = listed.contains(root) ? ["the home folder"] : []
+        names += ["Desktop", "Documents", "Downloads", "Pictures"].filter { listed.contains(root + "/" + $0) }
+        return names
+    }
+
     static func readsProtectedFolders(_ paths: [String], home: URL = Paths.home) -> Bool {
-        var root = home.path(percentEncoded: false)
-        if root.count > 1, root.hasSuffix("/") { root.removeLast() }
-        return paths.contains(root) || paths.contains(root + "/Desktop")
+        !protectedRoots(paths, home: home).isEmpty
     }
 
     /// The deny rules that keep a coding tool from pruning the backups or reading the backup
@@ -170,20 +286,19 @@ enum Audit {
                             : "~/.claude/settings.json is missing deny rules that keep coding tools from pruning the backups or reading the backup credentials: \(missing.joined(separator: ", ")).")
     }
 
-    private static func keychainCheck() async -> AuditItem {
-        let config = Paths.config
+    private static func keychainCheck(config: BackupConfig) async -> AuditItem {
         var missing: [String] = []
         if let file = config.passwordFile, !FileManager.default.isReadableFile(atPath: file) { missing.append(file) }
         for name in config.requiredKeychainItems {
             // Without -w, `security` reports whether the item exists but not its value.
             if await Shell.run("/usr/bin/security", ["find-generic-password", "-s", name]).status != 0 { missing.append(name) }
         }
-        return AuditItem(id: "keychain", title: "Backup secrets are in Keychain",
+        let sources = [config.passwordFile == nil ? nil : "a readable password file",
+                       config.requiredKeychainItems.isEmpty ? nil : "the configured Keychain entries"].compactMap { $0 }
+        return AuditItem(id: "keychain", title: "Configured credentials",
                          status: missing.isEmpty ? .pass : .fail,
-                         detail: missing.isEmpty ? (config.passwordFile == nil
-                                                    ? "The backup password and backup key are in the login keychain, never in plain files."
-                                                    : "The backup key is in the login keychain; the backup password is in its own file.")
-                                                 : "Missing: \(missing.joined(separator: ", ")).")
+                         detail: missing.isEmpty ? "Found \(sources.formatted(.list(type: .and)))."
+                             : "Missing or unreadable credentials include \(missing.joined(separator: ", ")).")
     }
 
     /// Every backup alert is a macOS notification: if Restic Pilot may not post them, a failing
@@ -198,7 +313,7 @@ enum Audit {
     }
 
     static func notificationItem(_ status: UNAuthorizationStatus?) -> AuditItem {
-        let title = "Backup alerts can reach you"
+        let title = "Notification permission"
         let settings = "System Settings > Notifications > Restic Pilot"
         switch status {
         case .authorized:
