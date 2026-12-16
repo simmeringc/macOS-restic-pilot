@@ -133,6 +133,53 @@ import Testing
         #expect(answers.problems(for: .schedule, home: home).first?.contains("at least as long") == true)
     }
 
+    @Test func checksPatternsEvenForWholeHome() {
+        var answers = filled()
+        answers.excludes = "# notes\n*.tmp\n!**/[a-z].txt\n"
+        #expect(answers.problems(for: .folders, home: home).isEmpty)
+        answers.excludes += "[unclosed\ntrailing\\\n"
+        for wholeHome in [true, false] {
+            answers.wholeHome = wholeHome
+            let errors = answers.problems(for: .folders, home: home)
+            #expect(errors.contains { $0.contains("[unclosed") })
+            #expect(errors.contains { $0.contains("trailing\\") })
+        }
+    }
+
+    @Test func validatesMonthlyCheckFormatsAndBounds() {
+        for value in ["5%", "0.1%", "100%", "100.0%", "1/10", "1/1", "10/10", "500M", "1", "2K", "1G", "2T"] {
+            #expect(SetupAnswers.checkSubsetProblem(value) == nil, "\(value)")
+        }
+        for value in ["0%", "0.05%", "100.1%", "100.0000000000000001%", "0.0999999999999999999%",
+                      ".1%", "0/5", "6/5", "1/0", "0", "0M", "abc", "1m", "5%\n", "-2", ""] {
+            #expect(SetupAnswers.checkSubsetProblem(value) != nil, "\(value)")
+        }
+        let config = BackupConfig(values: ["CHECK_SUBSET": "0%"], home: home.path)
+        var answers = SetupAnswers.from(config: config, paths: ".", excludes: "")
+        #expect(!answers.setupProblems(for: .schedule, home: home).isEmpty)
+        answers.checkSubset = "0500M"
+        #expect(answers.setupProblems(for: .schedule, home: home).isEmpty)
+        let values = answers.configValues(home: home.path, resticBinary: config.resticBinary, passwordFile: nil)
+        #expect(values.contains { $0 == ("CHECK_SUBSET", "500M") })
+    }
+
+    @Test func recoverySkipsBackupChoicesButRequiresConnectionAndHost() {
+        var answers = filled()
+        answers.wholeHome = false
+        answers.watchdogHours = 0
+        #expect(!answers.allProblems(home: home).isEmpty)
+        answers.choice = .recover
+        #expect(answers.allProblems(home: home).isEmpty)
+        answers.password = ""
+        #expect(!answers.allProblems(home: home).isEmpty)
+        answers.usesPasswordFile = true
+        #expect(answers.allProblems(home: home).isEmpty)
+        answers.host = " "
+        #expect(answers.allProblems(home: home).first?.contains("previous") == true)
+        answers.choice = .create
+        #expect(!answers.problems(for: .password, home: home).isEmpty)
+    }
+
     @Test func writesTheSettingsFiles() {
         var answers = filled()
         #expect(answers.backupPathsText.hasSuffix("\n.\n"))
@@ -249,8 +296,13 @@ import Testing
     }
 
     @Test func keychainCommandQuotesTheSecret() {
-        let command = KeychainStore.saveCommand(#"pa"ss\word with spaces"#, service: "restic-data-repo", account: "alex")
-        #expect(command == #"add-generic-password -U -a "alex" -s "restic-data-repo" -w "pa\"ss\\word with spaces""# + "\n")
+        let command = KeychainStore.saveCommand(#"pa"ss\word with spaces"#, service: "restic-data-repo", account: "operator")
+        #expect(command == #"add-generic-password -a "operator" -s "restic-data-repo" -w "pa\"ss\\word with spaces""# + "\n")
+    }
+
+    @Test func deleteCommandTargetsOnlyTheQuotedAccountAndService() {
+        let command = KeychainStore.deleteCommand(service: #"test\service"2"#, account: #"an "operator""#)
+        #expect(command == #"delete-generic-password -a "an \"operator\"" -s "test\\service\"2""# + "\n")
     }
 
     @Test func describesSchedules() {

@@ -15,6 +15,7 @@ final class SetupFlow {
     private(set) var failure: SetupFailure?
     private(set) var running = false
     private(set) var finished = false
+    private(set) var runStartedAt: Date?
     /// True when setup runs again over existing settings.
     let rerun: Bool
     let environment: SetupEnvironment
@@ -24,17 +25,17 @@ final class SetupFlow {
         self.rerun = rerun
         let recommended = environment.backupFolder
             .flatMap { try? String(contentsOf: $0.appending(path: "examples/excludes"), encoding: .utf8) } ?? ""
+        self.recommendedExcludes = recommended
         if rerun {
             let config = environment.existingConfig
-            let dir = environment.configDir
-            answers = SetupAnswers.from(config: config,
-                                        paths: try? String(contentsOf: dir.appending(path: "backup-paths"), encoding: .utf8),
-                                        excludes: try? String(contentsOf: dir.appending(path: "excludes"), encoding: .utf8))
+            let files = SetupFolderFiles(directory: environment.configDir)
+            answers = SetupAnswers.from(config: config, paths: files.paths, excludes: files.excludes ?? recommended)
+            answers.fileProblems = files.problems
+            if !files.problems.isEmpty { answers.wholeHome = false }
         } else {
             answers = SetupAnswers(excludes: recommended)
         }
         resticPath = environment.resticBinary
-        self.recommendedExcludes = recommended
         Task { await checkSaved() }
     }
 
@@ -53,24 +54,51 @@ final class SetupFlow {
 
     func recheckRestic() { resticPath = SetupEnvironment.findRestic() }
 
-    var problems: [String] { answers.problems(for: step, home: environment.home) }
+    var visibleSteps: [SetupStep] { answers.choice.steps }
+
+    func choose(_ choice: SetupAnswers.Choice) {
+        guard !running, !finished, choice != answers.choice, !(choice == .create && answers.usesPasswordFile) else { return }
+        if choice == .create || answers.choice == .create {
+            answers.password = ""
+            answers.confirmation = ""
+        }
+        if choice == .recover, !rerun { answers.host = "" }
+        if choice != .recover, answers.host.isEmpty { answers.host = SetupAnswers.defaultHost }
+        answers.choice = choice
+        step = .welcome
+        reached = .welcome
+        tasks = [:]
+        failure = nil
+        showProblems = false
+    }
+
+    var problems: [String] { answers.setupProblems(for: step, home: environment.home) }
 
     func goForward() {
+        guard !running, !finished else { return }
         if step == .welcome, resticPath == nil { showProblems = true; return }
         guard problems.isEmpty else { showProblems = true; return }
         showProblems = false
-        if let next = SetupStep(rawValue: step.rawValue + 1) {
+        if let next = visibleSteps.first(where: { $0.rawValue > step.rawValue }) {
             step = next
             if next.rawValue > reached.rawValue { reached = next }
         }
     }
 
     func goBack() {
+        guard !running, !finished else { return }
         showProblems = false
-        if let previous = SetupStep(rawValue: step.rawValue - 1) { step = previous }
+        if let previous = visibleSteps.last(where: { $0.rawValue < step.rawValue }) { step = previous }
     }
 
-    func canOpen(_ target: SetupStep) -> Bool { target.rawValue <= reached.rawValue && !running }
+    func canOpen(_ target: SetupStep) -> Bool {
+        visibleSteps.contains(target) && target.rawValue <= reached.rawValue && !running && !finished
+    }
+
+    nonisolated static func backupFinishedSince(_ startedAt: Date?, lastSuccess: Date?, isBackingUp: Bool) -> Bool {
+        guard !isBackingUp, let lastSuccess else { return false }
+        return startedAt.map { lastSuccess > $0 } ?? true
+    }
 
     func state(of task: SetupTask) -> SetupTaskState { tasks[task] ?? .waiting }
 
@@ -87,7 +115,8 @@ final class SetupFlow {
     }
 
     func run(model: BackupModel) async {
-        guard !running, !model.settingsBusy else { return }
+        guard !running, !finished, !model.settingsBusy else { return }
+        runStartedAt = .now
         running = true
         failure = nil
         tasks = [:]
@@ -96,8 +125,13 @@ final class SetupFlow {
         let runner = SetupRunner(answers: answers, environment: environment)
         do {
             try await runner.run { task, state in await MainActor.run { self.tasks[task] = state } }
-            finished = true
             await model.refresh()
+            if answers.choice == .recover {
+                model.usePrimary()
+                // The same scope may have a cached failure from before reconnecting.
+                if !model.loadingRepository { Task { await model.loadRepository() } }
+            }
+            finished = true
         } catch {
             failure = error
             // A later failure does not undo "restic init". Retry against the new repository.
@@ -121,8 +155,9 @@ struct SetupWizard: View {
     var body: some View {
         NavigationSplitView {
             List(selection: Binding(get: { flow.step }, set: { if let step = $0, flow.canOpen(step) { flow.step = step } })) {
-                ForEach(SetupStep.allCases) { step in
-                    StepRow(step: step, current: flow.step, reached: flow.reached, finished: flow.finished)
+                ForEach(flow.visibleSteps) { step in
+                    StepRow(step: step, current: flow.step, reached: flow.reached, finished: flow.finished,
+                            recovering: flow.answers.choice == .recover)
                         .tag(step)
                         .selectionDisabled(!flow.canOpen(step))
                 }
@@ -148,7 +183,10 @@ struct SetupWizard: View {
         case .folders: FoldersPage(answers: $flow.answers, flow: flow)
         case .schedule: SchedulePage(answers: $flow.answers, flow: flow)
         case .access: AccessPage(flow: flow)
-        case .finish: FinishPage(flow: flow, onClose: onClose)
+        case .finish:
+            FinishPage(flow: flow) {
+                flow = SetupFlow(environment: flow.environment, rerun: true)
+            }
         }
     }
 
@@ -172,10 +210,18 @@ struct SetupWizard: View {
             }
             switch flow.step {
             case .finish:
-                if flow.finished {
+                if flow.finished && flow.answers.choice == .recover {
+                    Button("Done") { onClose() }
+                    Button("Browse & Restore Files") {
+                        model.requestedSection = .restore
+                        onClose()
+                    }.keyboardShortcut(.defaultAction).buttonStyle(.borderedProminent)
+                } else if flow.finished {
                     Button("Done") { onClose() }.keyboardShortcut(.defaultAction).buttonStyle(.borderedProminent)
                 } else {
-                    Button(flow.failure == nil ? "Set Up" : "Try Again") { Task { await flow.run(model: model) } }
+                    Button(flow.failure == nil ? (flow.answers.choice == .recover ? "Connect Read-Only" : "Set Up") : "Try Again") {
+                        Task { await flow.run(model: model) }
+                    }
                         .keyboardShortcut(.defaultAction).buttonStyle(.borderedProminent)
                         .disabled(flow.running || model.settingsBusy || !flow.answers.allProblems(home: flow.environment.home).isEmpty)
                 }
@@ -196,11 +242,13 @@ private struct StepRow: View {
     let current: SetupStep
     let reached: SetupStep
     let finished: Bool
+    let recovering: Bool
 
     var body: some View {
         let done = finished || step.rawValue < reached.rawValue && step != current
         Label {
-            Text(step.title).foregroundStyle(step.rawValue <= reached.rawValue ? .primary : .tertiary)
+            Text(recovering && step == .mac ? "Previous Mac" : step.title)
+                .foregroundStyle(step.rawValue <= reached.rawValue ? .primary : .tertiary)
         } icon: {
             Image(systemName: done ? "checkmark.circle.fill" : step.symbol)
                 .foregroundStyle(done ? AnyShapeStyle(.green) : AnyShapeStyle(.secondary))
@@ -294,20 +342,37 @@ private struct WelcomePage: View {
                         Text("Encrypted backups of your Mac, in storage you own.").font(.title3).foregroundStyle(.secondary)
                     }
                 }
-                VStack(alignment: .leading, spacing: 14) {
-                    Feature(symbol: "lock.icloud", title: "Encrypted before it leaves your Mac",
-                            text: "restic encrypts every file with your password. Your storage provider only ever sees scrambled data.")
-                    Feature(symbol: "clock.arrow.circlepath", title: "Every hour, on its own",
-                            text: "Backups run in the background, only send what changed, and keep a history you can restore from.")
-                    Feature(symbol: "bell.badge", title: "Tells you when something is wrong",
-                            text: "A menu bar icon shows the state at a glance, and an alert goes out if backups stop.")
+                VStack(alignment: .leading, spacing: 10) {
+                    Picker("How would you like to start?", selection: Binding(get: { flow.answers.choice }, set: flow.choose)) {
+                        ForEach(SetupAnswers.Choice.allCases.filter { $0 != .create || !flow.answers.usesPasswordFile }) {
+                            Text($0.title).tag($0)
+                        }
+                    }
+                    .pickerStyle(.radioGroup)
+                    if flow.answers.usesPasswordFile {
+                        Text("Setup will reuse the configured password file. Creating a new backup is unavailable.")
+                            .foregroundStyle(.secondary)
+                    }
+                    switch flow.answers.choice {
+                    case .create:
+                        Feature(symbol: "lock.icloud", title: "Start a new history",
+                                text: "Choose an empty destination, create a password and schedule encrypted backups.")
+                    case .connect:
+                        Feature(symbol: "clock.arrow.circlepath", title: "Continue scheduled backups",
+                                text: "Use your existing password. Setup enables backups and automatic cleanup for the host you choose. If you still need to restore files, choose Recover first.")
+                    case .recover:
+                        Feature(symbol: "clock.arrow.circlepath", title: "Restore before scheduling",
+                                text: "Browse and restore the previous Mac’s files. Backups and cleanup stay off until you enable them separately.")
+                    }
                 }
                 GroupBox {
                     VStack(alignment: .leading, spacing: 10) {
                         Text("You will need").font(.headline)
                         Label("A Backblaze B2 bucket and an application key for it, or another place restic can store a repository.", systemImage: "externaldrive.badge.icloud")
                         resticRow
-                        Label("About five minutes. The first backup then runs in the background.", systemImage: "timer")
+                        if flow.answers.choice == .recover {
+                            Label("The existing repository password and the previous Mac’s host name.", systemImage: "key")
+                        }
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
                 }
@@ -358,8 +423,10 @@ struct StoragePage: View {
     let flow: SetupFlow
 
     var body: some View {
-        StepPage(title: "Where should backups go?",
-                 subtitle: "Restic Pilot keeps the backup in a restic repository. Backblaze B2 is cheap and reliable; any place restic supports works too.",
+        StepPage(title: answers.choice == .create ? "Where should backups go?" : "Where is the existing repository?",
+                 subtitle: answers.choice == .recover
+                    ? "Enter the original repository location. Setup checks access without writing to the repository."
+                    : "Choose Backblaze B2 or another location supported by restic.",
                  problems: []) {
             StorageFields(answers: $answers)
         }
@@ -403,8 +470,8 @@ struct StorageFields: View {
                 Text("Application key")
             } footer: {
                 SectionNote(answers.keySaved
-                    ? "A key is already saved in Keychain. Leave these empty to keep using it."
-                    : "In Backblaze, open Application Keys and add a key for this bucket only. A key that cannot delete files is safest; Security checks it. The key is saved in your login keychain, never in a file.")
+                    ? "Leave both fields blank to reconnect with saved storage credentials. To replace them, enter the new key ID and application key. Each blank field keeps its saved value."
+                    : "Enter the key ID and application key for this storage location. Setup saves both in your login Keychain after checking the connection.")
             }
         }
     }
@@ -416,26 +483,20 @@ private struct PasswordPage: View {
     @State private var suggested: String?
 
     var body: some View {
-        StepPage(title: "Choose the repository password",
-                 subtitle: "restic encrypts the backup with this password. Without it, nobody can read the backup, and that includes you.",
+        StepPage(title: answers.choice == .create ? "Create a repository password" : "Use the existing repository password",
+                 subtitle: answers.choice == .create
+                    ? "Choose a new password for this backup. Keep a second copy somewhere you can reach if you lose this Mac."
+                    : "Setup checks the password that opens this repository. It does not rotate the repository’s encryption password.",
                  problems: []) {
             Section {
-                Picker("Repository", selection: $answers.choice) {
-                    ForEach(SetupAnswers.Choice.allCases) { Text($0.title).tag($0) }
-                }
-                .pickerStyle(.radioGroup)
-                .disabled(answers.usesPasswordFile)
-            } footer: {
-                SectionNote(answers.choice == .create
-                    ? "Setup creates a new, empty repository at the location you chose."
-                    : "Use this to move to a new Mac or to set up again. Setup checks the password before it saves anything.")
+                LabeledContent("Mode", value: answers.choice.title)
             }
             Section {
                 if answers.usesPasswordFile {
                     LabeledContent("Password", value: "Configured password file")
                 } else {
                     SecureField("Password", text: $answers.password,
-                                prompt: Text(answers.choice == .connect && answers.passwordSaved ? "Saved in Keychain" : "Required"))
+                                prompt: Text(answers.choice != .create && answers.passwordSaved ? "Saved in Keychain" : "Required"))
                 }
                 if answers.choice == .create {
                     SecureField("Confirm password", text: $answers.confirmation)
@@ -456,9 +517,13 @@ private struct PasswordPage: View {
             } header: {
                 Text("Password")
             } footer: {
-                SectionNote(answers.usesPasswordFile
-                    ? "Setup uses the same password file as scheduled backups and leaves it unchanged. To use another source, change RESTIC_PASSWORD_FILE in the config file and reopen setup."
-                    : "Saved in your login keychain so backups run on their own. Keep a second copy somewhere safe. Security shows the location as a reminder.")
+                if answers.usesPasswordFile {
+                    SectionNote("Setup reads the configured password file and leaves it unchanged.")
+                } else if answers.choice != .create && answers.passwordSaved {
+                    SectionNote("Leave Password blank to reconnect with the saved password. Enter the repository’s current password to update the copy in Keychain.")
+                } else {
+                    SectionNote("Setup saves the password in your login Keychain after the connection succeeds.")
+                }
             }
             if answers.choice == .create {
                 Section {
@@ -476,10 +541,22 @@ private struct MacPage: View {
     let flow: SetupFlow
 
     var body: some View {
-        StepPage(title: "Name this Mac",
-                 subtitle: "restic records this name with every snapshot, so one repository can hold backups from several Macs.",
-                 problems: []) {
-            HostFields(answers: $answers)
+        if answers.choice == .recover {
+            StepPage(title: "Which Mac are you recovering?",
+                     subtitle: "Enter the exact host name used for the previous Mac’s snapshots. Restore opens with that Mac selected.",
+                     problems: []) {
+                Section {
+                    TextField("Previous Mac’s host name", text: $answers.host, prompt: Text("my-mac"))
+                } footer: {
+                    SectionNote("Look for RESTIC_HOST in the old config file. You can switch Macs in Restore.")
+                }
+            }
+        } else {
+            StepPage(title: "Name this Mac",
+                     subtitle: "restic records this name with every snapshot, so one repository can hold backups from several Macs.",
+                     problems: []) {
+                HostFields(answers: $answers)
+            }
         }
     }
 }
@@ -510,7 +587,11 @@ private struct FoldersPage: View {
         StepPage(title: "Choose what to back up",
                  subtitle: "The whole home folder is the safe choice: new folders are included without you having to remember them.",
                  problems: []) {
-            FolderFields(answers: $answers, home: flow.environment.home, recommended: flow.recommendedExcludes)
+            if answers.fileProblems.isEmpty {
+                FolderFields(answers: $answers, home: flow.environment.home, recommended: flow.recommendedExcludes)
+            } else {
+                ProblemList(problems: answers.fileProblems)
+            }
         }
     }
 }
@@ -612,6 +693,11 @@ private struct SchedulePage: View {
                  subtitle: "Backups only send what changed, so running them often is cheap. Old backups are thinned out once a day.",
                  problems: []) {
             ScheduleFields(answers: $answers)
+            Section {
+                TextField("Monthly data check", text: $answers.checkSubset)
+            } footer: {
+                SectionNote("How much restic downloads to verify each month. Enter a percentage (5%), a fraction (1/10) or a size (500M).")
+            }
         }
     }
 }
@@ -723,19 +809,23 @@ private struct StepLine: View {
 private struct FinishPage: View {
     @Environment(BackupModel.self) private var model
     @Bindable var flow: SetupFlow
-    var onClose: () -> Void
+    let enableSchedule: () -> Void
     @State private var showDetail = false
 
     var body: some View {
         let answers = flow.answers
         let started = flow.running || flow.failure != nil || flow.finished
-        StepPage(title: flow.finished ? "You are all set" : "Review and set up",
-                 subtitle: flow.finished
-                    ? (answers.runFirstBackup || flow.rerun
-                        ? "Backups now run \(BackupConfig.describeInterval(answers.intervalMinutes)). The first one is the big one; it runs in the background, so you can close this window."
-                        : "Backups now run \(BackupConfig.describeInterval(answers.intervalMinutes)). The first one starts on schedule, in about \(BackupConfig.intervalLength(answers.intervalMinutes)).")
-                    : "Check your choices. Set Up tests the connection first and changes nothing if it fails.",
-                 problems: answers.allProblems(home: flow.environment.home)) {
+        let recovery = answers.choice == .recover
+        StepPage(title: recovery ? (flow.finished ? "Ready to restore" : "Review recovery")
+                                 : (flow.finished ? "You are all set" : "Review and set up"),
+                 subtitle: subtitle, problems: answers.allProblems(home: flow.environment.home)) {
+            if flow.finished && recovery {
+                Section {
+                    Button("Enable Scheduled Backups…", action: enableSchedule)
+                } footer: {
+                    SectionNote("After restoring your files, review folders and retention in setup before enabling automatic cleanup.")
+                }
+            }
             if let failure = flow.failure {
                 Section {
                     Label(failure.message, systemImage: "xmark.octagon.fill")
@@ -755,9 +845,9 @@ private struct FinishPage: View {
                     ForEach(SetupTask.allCases) { task in
                         TaskRow(title: task.title(for: answers.choice), state: flow.state(of: task))
                     }
-                    if flow.finished {
+                    if flow.finished && !recovery {
                         if answers.runFirstBackup || flow.rerun {
-                            FirstBackupRow(first: !flow.rerun)
+                            FirstBackupRow(first: !flow.rerun, startedAt: flow.runStartedAt)
                         } else {
                             Label("First backup starts on schedule, in about \(BackupConfig.intervalLength(answers.intervalMinutes))", systemImage: "clock")
                                 .foregroundStyle(.secondary)
@@ -769,12 +859,16 @@ private struct FinishPage: View {
                 Section("Summary") {
                     LabeledContent("Storage", value: BackupConfig(values: ["RESTIC_REPOSITORY": answers.repository], home: "").destination)
                     LabeledContent("Repository", value: answers.choice == .create ? "New" : "Existing")
-                    LabeledContent("This Mac", value: answers.host)
-                    LabeledContent("Back up", value: answers.wholeHome ? "Whole home folder" : answers.folders.map { "~/\($0)" }.joined(separator: ", "))
-                    LabeledContent("Schedule", value: BackupConfig.describeInterval(answers.intervalMinutes).capitalizedFirst)
-                    LabeledContent("History", value: "Hourly for \(BackupConfig.describe(answers.hourlyRetention)), daily for \(BackupConfig.describe(answers.dailyRetention))")
+                    LabeledContent(recovery ? "Previous Mac" : "This Mac", value: answers.host)
+                    if recovery {
+                        LabeledContent("Backups and cleanup", value: "Off")
+                    } else {
+                        LabeledContent("Back up", value: answers.wholeHome ? "Whole home folder" : answers.folders.map { "~/\($0)" }.joined(separator: ", "))
+                        LabeledContent("Schedule", value: BackupConfig.describeInterval(answers.intervalMinutes).capitalizedFirst)
+                        LabeledContent("History", value: "Hourly for \(BackupConfig.describe(answers.hourlyRetention)), daily for \(BackupConfig.describe(answers.dailyRetention))")
+                    }
                 }
-                if !flow.rerun && !started {
+                if !recovery && !flow.rerun && !started {
                     Section {
                         Toggle("Run the first backup now", isOn: $flow.answers.runFirstBackup)
                     } footer: {
@@ -783,6 +877,21 @@ private struct FinishPage: View {
                 }
             }
         }
+    }
+
+    private var subtitle: String {
+        let answers = flow.answers
+        if answers.choice == .recover {
+            return flow.finished
+                ? "Connected read-only. Scheduled backups and automatic cleanup are disabled. Choose Browse & Restore Files to recover your data."
+                : "Setup checks read-only access and installs the restore tools. It won’t schedule backups or clean up snapshots."
+        }
+        guard flow.finished else { return "Set Up tests the connection and enables scheduled backups and cleanup for this Mac." }
+        let schedule = "Backups now run \(BackupConfig.describeInterval(answers.intervalMinutes))."
+        if flow.rerun { return schedule }
+        return schedule + (answers.runFirstBackup
+            ? " The first backup runs in the background."
+            : " The first backup starts in about \(BackupConfig.intervalLength(answers.intervalMinutes)).")
     }
 }
 
@@ -811,15 +920,18 @@ private struct FirstBackupRow: View {
     @Environment(BackupModel.self) private var model
     /// "First backup" on a new setup; "Backup" when setup ran again over a working one.
     let first: Bool
+    let startedAt: Date?
     private var name: String { first ? "First backup" : "Backup" }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
-            if model.lastSuccess != nil && !model.isBackingUp {
+            if SetupFlow.backupFinishedSince(startedAt, lastSuccess: model.lastSuccess, isBackingUp: model.isBackingUp) {
                 TaskRow(title: "\(name) finished", state: .done)
             } else if let progress = model.progress {
                 TaskRow(title: "\(name) running", state: .running)
                 ProgressSummary(progress: progress)
+            } else if !first && !model.isBackingUp {
+                TaskRow(title: "Waiting for the next backup", state: .waiting)
             } else {
                 TaskRow(title: model.isBackingUp ? "\(name) starting" : "\(name) starts in a moment", state: .running)
             }
