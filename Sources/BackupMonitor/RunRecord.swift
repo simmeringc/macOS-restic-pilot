@@ -8,6 +8,8 @@ import Foundation
 ///   2026-10-07 20:33 OK   snapshot 9f42da6a  24 new, 603 changed  +513826237 bytes  253s  "1 file vanished while being read"
 ///   2026-10-07 15:02 FAIL exit 1  no snapshot  "unable to open repository"
 ///   2026-10-07 15:02 OK   forget+prune  removed 3 snapshots  41s
+///   2026-10-08 15:02 OK   forget  removed 3 snapshots  2s
+///   2026-10-08 15:03 OK   prune  39s
 ///   2026-10-07 15:03 OK   check 5%  790s
 ///   2026-10-07 16:00 SKIP previous run still going
 ///   2026-10-07 18:00 WARN no successful backup for 4h (last: Tue 10-07 14:00)
@@ -82,11 +84,13 @@ struct RunRecord: Identifiable, Hashable {
         if detail.hasPrefix("restore") { return .restore }
         if detail.hasPrefix("preview from ") { return .preview }
         if detail.hasPrefix("compare from ") { return .compare }
-        if detail.hasPrefix("forget+prune") { return .cleanup }
         if detail.hasPrefix("check") { return .check }
         if detail.hasPrefix("config mirror") { return .configs }
         if detail.hasPrefix("snapshot") || detail.hasPrefix("exit") { return .backup }
-        return .other
+        switch detail.prefix(while: { !$0.isWhitespace }) {
+        case "forget", "prune", "forget+prune": return .cleanup
+        default: return .other
+        }
     }
 
     /// Compiled once: status.log grows by roughly 26,000 lines a year.
@@ -188,6 +192,7 @@ struct RunRecord: Identifiable, Hashable {
         case (.configs, .ok):
             return count.map { "Mirrored \($0.formatted()) config files" } ?? "Config files mirrored"
         case (.cleanup, .ok):
+            if detail.hasPrefix("prune") { return "Compacted repository" }
             return count.map { $0 == 0 ? "No snapshots to remove" : "Removed \($0) old snapshot\($0 == 1 ? "" : "s")" } ?? "Old snapshots removed"
         case (.check, .ok):
             return "Downloaded 5% of the backup and verified it"

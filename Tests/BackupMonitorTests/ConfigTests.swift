@@ -48,6 +48,25 @@ import Testing
         #expect(config.watchdogHours == 3 && config.mirrorDirectory == nil && config.mirrorKeep.isEmpty)
     }
 
+    @Test func pruneIntervalDefaultsToWeeklyAndRequiresWholeDays() {
+        #expect(BackupConfig(home: home).pruneIntervalDays == 7)
+        for (value, expected) in [("1", 1), ("7", 7), ("14", 14), ("90", 90), ("", 7),
+                                  ("0", 7), ("91", 7), ("abc", 7), ("1.5", 7), ("+2", 7)] {
+            let config = BackupConfig(values: ["PRUNE_INTERVAL_DAYS": value], home: home)
+            #expect(config.pruneIntervalDays == expected, "\(value)")
+        }
+    }
+
+    @Test func monthlyCheckAcceptsOnlyBoundedPercentagesFractionsAndPositiveSizes() {
+        for value in ["0.1%", "0.5%", "5%", "99.99%", "100%", "100.0%", "1/10", "5/5", "1", "2K", "500M", "3G", "1T"] {
+            #expect(BackupConfig.checkSubsetProblem(value) == nil, "\(value)")
+        }
+        for value in ["", "0%", "0.05%", "100.1%", "150%", "-1%", "1.%", "1%\n",
+                      "0/5", "6/5", "10/9", "1/0", "1/2/3", "0", "0M", "01M", "1.5G", "1GB", "1m"] {
+            #expect(BackupConfig.checkSubsetProblem(value) != nil, "\(value)")
+        }
+    }
+
     @Test func emptyValuesFallBackToDefaults() {
         let config = BackupConfig(values: ["RESTIC_BIN": "", "MIRROR_DIR": "", "WATCHDOG_HOURS": "x", "MIRROR_KEEP": "a  b"],
                                   home: home, hostName: "h")
@@ -67,9 +86,28 @@ import Testing
             "/tmp/backblazeb2.com", "s3:s3.amazonaws.com/backblazeb2.com", "s3:evilbackblazeb2.com/bucket",
             "s3:backblazeb2.com.evil.com/bucket", "rest:https://backblazeb2.com/repo", "sftp:host:/backblazeb2.com",
             "s3:backblazeb2.com@example.org/bucket", "s3:example.org?redirect=backblazeb2.com",
-            "s3:example.org#backblazeb2.com", "s3:ftp://backblazeb2.com/bucket"
+            "s3:example.org#backblazeb2.com", "s3:ftp://backblazeb2.com/bucket",
+            "s3:.backblazeb2.com/bucket", "s3:https://s3..backblazeb2.com/bucket"
         ] {
             #expect(!BackupConfig(values: ["RESTIC_REPOSITORY": repository], home: home).isBackblaze, "\(repository)")
+        }
+    }
+
+    @Test func settingsDefaultsAreOnlyForMissingFiles() throws {
+        let fm = FileManager.default
+        let folder = fm.temporaryDirectory.appending(path: UUID().uuidString)
+        try fm.createDirectory(at: folder, withIntermediateDirectories: false)
+        defer { try? fm.removeItem(at: folder) }
+        for name in ["backup-paths", "excludes"] {
+            let file = folder.appending(path: name)
+            #expect(try BackupConfig.settingsText(at: file) == nil)
+            try Data().write(to: file)
+            #expect(try BackupConfig.settingsText(at: file) == "")
+            try Data([0xff]).write(to: file)
+            #expect(throws: (any Error).self) { try BackupConfig.settingsText(at: file) }
+            try fm.removeItem(at: file)
+            try fm.createSymbolicLink(at: file, withDestinationURL: folder.appending(path: "missing"))
+            #expect(throws: (any Error).self) { try BackupConfig.settingsText(at: file) }
         }
     }
 
@@ -85,6 +123,7 @@ import Testing
         #expect(BackupConfig.excludesState(at: file) == .readable)
         try fm.setAttributes([.posixPermissions: 0], ofItemAtPath: file.path)
         #expect(BackupConfig.excludesState(at: file) == .unreadable)
+        #expect(throws: (any Error).self) { try BackupConfig.settingsText(at: file) }
         try fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: file.path)
         #expect(BackupConfig.excludesState(at: file) == .readable)
     }

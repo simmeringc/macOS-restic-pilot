@@ -59,6 +59,27 @@ import Testing
         #expect(multiple.count == 12 && multiple.summary == "Cleared 12 stale locks")
     }
 
+    @Test func cleanupRecognizesOnlyWholeCommandsAndPreservesLegacyHistory() throws {
+        for command in ["forget", "forget+prune"] {
+            let removed = try parse("2026-10-07 15:02 OK   \(command)  removed 1 snapshots  4s")
+            #expect(removed.kind == .cleanup && removed.count == 1 && removed.duration == 4)
+            #expect(removed.summary == "Removed 1 old snapshot")
+            let none = try parse("2026-10-07 15:02 OK   \(command)  removed 0 snapshots  3s")
+            #expect(none.summary == "No snapshots to remove")
+        }
+        let prune = try parse("2026-10-07 15:03 OK   prune  39s")
+        #expect(prune.kind == .cleanup && prune.count == nil && prune.duration == 39)
+        #expect(prune.summary == "Compacted repository")
+        for command in ["forget", "prune", "forget+prune"] {
+            let failed = try parse("2026-10-07 15:04 FAIL \(command)  \"repository locked\"")
+            #expect(failed.kind == .cleanup && failed.outcome == .fail)
+            #expect(failed.summary == "Failed: repository locked")
+        }
+        for word in ["forgetful", "pruned", "forget+prune-extra"] {
+            #expect(try parse("2026-10-07 15:02 OK   \(word)  1s").kind == .other)
+        }
+    }
+
     @Test func housekeeping() throws {
         let mirror = try parse("2026-10-07 15:00 OK   config mirror 504 files")
         #expect(mirror.kind == .configs && mirror.count == 504)

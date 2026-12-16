@@ -2,7 +2,7 @@
 # Hourly restic backup of the folders in backup-paths (minus the excludes file), run by launchd
 # (com.simmeringc.restic-data-backup). Also runs at login, so a backup interrupted by a reboot
 # resumes on its own. When MIRROR_DIR is set, each run first mirrors config files there
-# (restic-data-configs). Once a day: forget + prune (KEEP_HOURLY, KEEP_DAILY). Once a month: check
+# (restic-data-configs). Daily retention, weekly compaction by default. Once a month: check
 # CHECK_SUBSET of the data, then a restore test (restic-data-restore-test: restores a few random
 # files and compares them).
 #
@@ -16,7 +16,8 @@
 #   WARN  snapshot <id>  ...  "<n> files unreadable: <first reason>"   saved, but some files were skipped
 #   FAIL  exit <code>  no snapshot  "<error>"
 #   INFO  unlock  removed <n> stale lock(s)
-#   OK    forget+prune  removed <n> snapshots  <s>s
+#   OK    forget  removed <n> snapshots  <s>s
+#   OK    prune  <s>s
 #   OK    repository size <bytes> bytes      once a day, after cleanup
 #   OK    check 5%  <s>s
 #   OK    restore test  <n> files matched  <bytes> bytes  <s>s   (written by restic-data-restore-test)
@@ -227,51 +228,97 @@ record_stats() {
   measuredAt=$(date -u '+%Y-%m-%dT%H:%M:%SZ') || return 1
   size=$(/usr/bin/jq -sr 'select(length == 1) | .[0] | objects |
     if has("total_size") then .total_size | numbers else empty end' <<< "$stats" 2>/dev/null) || return 1
-  [[ -n "$size" ]] && line "OK   repository size $size bytes"
   tmp=$(mktemp "$LOGDIR/.stats-cache.XXXXXX") || return 1
   if /usr/bin/jq -se --arg measuredAt "$measuredAt" '
-    select(length == 1) | .[0] | objects | {
+    select(length == 1) | .[0] | objects |
+    select(all(.total_size, .total_uncompressed_size, .total_blob_count, .snapshots_count;
+      . == null or (type == "number" and . >= 0 and . < 9223372036854775808 and floor == .))) |
+    select(.compression_space_saving == null or (.compression_space_saving | type == "number" and isfinite)) | {
       measuredAt: $measuredAt, source: "scheduled",
       totalSize: (.total_size // 0),
       totalUncompressedSize: (.total_uncompressed_size // 0),
       compressionSpaceSaving: (.compression_space_saving // 0),
       totalBlobCount: (.total_blob_count // 0),
       snapshotsCount: (.snapshots_count // 0)
-    } | select(del(.measuredAt, .source) | all(.[]; type == "number"))
-  ' <<< "$stats" > "$tmp" 2>/dev/null; then
-    mv -f "$tmp" "$LOGDIR/stats-cache.json" && return 0
+    }
+  ' <<< "$stats" > "$tmp" 2>/dev/null && mv -f "$tmp" "$LOGDIR/stats-cache.json"; then
+    [[ -n "$size" ]] && line "OK   repository size $size bytes"
+    return 0
   fi
   rm -f "$tmp"
   return 1
 }
 
-# Daily: forget old snapshots and prune.
-today=$(date +%Y-%m-%d)
-if [[ "$(cat "$LOGDIR/last-prune" 2>/dev/null)" != "$today" &&
-      "$(cat "$LOGDIR/last-cleanup-attempt" 2>/dev/null)" != "$today" ]]; then
+# Interpret local calendar dates at UTC midnight so DST never changes a day's
+# length. BSD date normalizes impossible dates, so check the round trip too.
+prune_due() {
+  local previous=$1 parsed midnight
+  [[ $previous != "$today" ]] || return 1
+  [[ $previous =~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}$' ]] || return 0
+  parsed=$(date -j -u -f '%Y-%m-%d %H:%M:%S' "$previous 00:00:00" '+%Y-%m-%d %s' 2>/dev/null) || return 0
+  [[ ${parsed% *} == "$previous" ]] || return 0
+  midnight=$(date -j -u -f '%Y-%m-%d %H:%M:%S' "$today 00:00:00" +%s) || return 1
+  # A future marker has no elapsed days yet.
+  (( midnight - ${parsed##* } >= PRUNE_INTERVAL_DAYS * 86400 ))
+}
+
+cleanup_step() {
+  local step=$1 start result code elapsed removed reason
   unlock_stale || true
-  header "forget"
-  t0=$(date +%s)
-  result=$(/usr/bin/caffeinate -i "$RESTIC" forget --retry-lock=15m --host "$RESTIC_HOST" --group-by host \
-    --keep-within-hourly "$KEEP_HOURLY" --keep-within-daily "$KEEP_DAILY" --prune 2>&1)
-  frc=$?
+  header "$step"
+  start=$(date +%s)
+  result=$(/usr/bin/caffeinate -i "$RESTIC" "$@" 2>&1)
+  code=$?
+  elapsed=$(( $(date +%s) - start ))
   print -r -- "$result" >> "$FULL"
-  removed=$(print -r -- "$result" | grep -oE 'remove [0-9]+ snapshots' | awk '{s+=$2} END {print s+0}')
-  if (( frc == 0 )); then
-    print -r -- "$today" > "$LOGDIR/last-prune"; line "OK   forget+prune  removed $removed snapshots  $(( $(date +%s) - t0 ))s"
-    rm -f "$LOGDIR/last-cleanup-attempt"
-    record_stats
-  else
-    print -r -- "$today" > "$LOGDIR/last-cleanup-attempt"
+  if (( code != 0 )); then
     reason=$(first_reason "$result")
-    line "FAIL forget+prune  \"${reason:-see ${FULL:t}}\""
-    if [[ -n "$reason" ]]; then
-      notify "Cleanup failed" "${reason%.}. Details in ${FULL:t}."
+  elif ! print -r -- "$today" > "$LOGDIR/last-$step"; then
+    reason="Could not save the last-$step date"
+  else
+    if [[ $step == forget ]]; then
+      removed=$(print -r -- "$result" | grep -oE 'remove [0-9]+ snapshots?' | awk '{s+=$2} END {print s+0}')
+      line "OK   forget  removed $removed snapshots  ${elapsed}s"
     else
-      notify "Cleanup failed" "Old snapshots were not removed. Details in ${FULL:t}."
+      line "OK   prune  ${elapsed}s"
     fi
+    return 0
   fi
-fi
+
+  print -r -- "$today" > "$LOGDIR/last-cleanup-attempt"
+  line "FAIL $step  \"${reason:-see ${FULL:t}}\""
+  reason=${reason:-The $step command failed}
+  notify "Cleanup failed" "${reason%.}. Details in ${FULL:t}."
+  return 1
+}
+
+daily_cleanup() {
+  local last_forget last_prune ran=0
+  [[ $(cat "$LOGDIR/last-cleanup-attempt" 2>/dev/null) != "$today" ]] || return 0
+  last_prune=$(cat "$LOGDIR/last-prune" 2>/dev/null) || last_prune=""
+  last_forget=$(cat "$LOGDIR/last-forget" 2>/dev/null) || last_forget=""
+  # Before the split, today's last-prune meant both steps had succeeded.
+  if [[ ! -e "$LOGDIR/last-forget" && $last_prune == "$today" ]]; then return 0; fi
+  if [[ $last_forget != "$today" ]]; then
+    cleanup_step forget --retry-lock=15m --host "$RESTIC_HOST" --group-by host \
+      --keep-within-hourly "$KEEP_HOURLY" --keep-within-daily "$KEEP_DAILY" || return 1
+    ran=1
+  fi
+  if prune_due "$last_prune"; then
+    cleanup_step prune --retry-lock=15m || return 1
+    ran=1
+  fi
+  (( ran )) || return 0
+  rm -f "$LOGDIR/last-cleanup-attempt"
+  # A shorter interval may make prune due after an earlier retention-only run.
+  if [[ $last_forget != "$today" ]] || ! grep -q "^$today .* OK   repository size " "$STATUS"; then
+    record_stats
+  fi
+}
+
+today=$(date +%Y-%m-%d)
+[[ $PRUNE_INTERVAL_DAYS == <1-90> ]] || PRUNE_INTERVAL_DAYS=7
+daily_cleanup
 
 # Monthly: download part of the repository and verify it. A failed check is retried the next day,
 # not every hour: each attempt downloads the whole subset and counts against the B2 download cap.

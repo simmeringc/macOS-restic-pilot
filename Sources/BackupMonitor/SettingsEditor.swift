@@ -7,6 +7,8 @@ struct SettingsEditor: View {
     @Environment(\.dismiss) private var dismiss
     @State private var answers: SetupAnswers
     @State private var original: SetupAnswers
+    @State private var loadProblem: String?
+    @State private var pruneIntervalDays: Int
     @State private var checkSubset: String
     @State private var restoreFiles: Int
     @State private var saving = false
@@ -19,11 +21,18 @@ struct SettingsEditor: View {
     init(expandSkipRules: Bool = false) {
         self.expandSkipRules = expandSkipRules
         let config = Paths.config
+        var unreadable: [String] = []
+        func read(_ url: URL) -> String? {
+            do { return try BackupConfig.settingsText(at: url) }
+            catch { unreadable.append(url.lastPathComponent); return nil }
+        }
         let loaded = SetupAnswers.from(config: config,
-                                       paths: try? String(contentsOf: Paths.backupPathsFile, encoding: .utf8),
-                                       excludes: try? String(contentsOf: Paths.excludesFile, encoding: .utf8))
+                                       paths: read(Paths.backupPathsFile), excludes: read(Paths.excludesFile))
+        _loadProblem = State(initialValue: unreadable.isEmpty ? nil :
+            "Couldn’t read \(unreadable.joined(separator: " and ")). Check the file contents and permissions, then reopen Edit Settings.")
         _answers = State(initialValue: loaded)
         _original = State(initialValue: loaded)
+        _pruneIntervalDays = State(initialValue: config.pruneIntervalDays)
         _checkSubset = State(initialValue: config.checkSubset)
         _restoreFiles = State(initialValue: config.restoreTestFiles)
         recommended = Setup.installer.flatMap {
@@ -33,9 +42,7 @@ struct SettingsEditor: View {
 
     private var problems: [String] {
         var list = [SetupStep.mac, .folders, .schedule].flatMap { answers.problems(for: $0) }
-        if checkSubset.range(of: "^[0-9]+(\\.[0-9]+)?%$", options: .regularExpression) == nil {
-            list.append("The monthly check takes a percentage, such as 5%.")
-        }
+        if let problem = BackupConfig.checkSubsetProblem(checkSubset) { list.append(problem) }
         return list
     }
 
@@ -74,8 +81,21 @@ struct SettingsEditor: View {
                             .symbolRenderingMode(.multicolor).fixedSize(horizontal: false, vertical: true)
                     }
                 }
-                FolderFields(answers: $answers, home: Paths.home, recommended: recommended, expandSkipRules: expandSkipRules)
+                if loadProblem == nil {
+                    FolderFields(answers: $answers, home: Paths.home, recommended: recommended, expandSkipRules: expandSkipRules)
+                }
                 ScheduleFields(answers: $answers)
+                Section {
+                    LabeledContent("Compact repository") {
+                        Stepper(value: $pruneIntervalDays, in: 1...90) {
+                            Text(pruneIntervalDays == 1 ? "Daily" : "Every \(pruneIntervalDays) days").monospacedDigit()
+                        }
+                    }
+                } header: {
+                    Text("Cleanup")
+                } footer: {
+                    SectionNote("Retention removes old snapshots daily. Compaction reclaims the space they used on this schedule.")
+                }
                 Section {
                     TextField("Data check", text: $checkSubset, prompt: Text("5%"))
                     Stepper(value: $restoreFiles, in: 1...100) {
@@ -93,9 +113,9 @@ struct SettingsEditor: View {
                 }
             }
             .formStyle(.grouped)
-            .disabled(saving)
+            .disabled(saving || loadProblem != nil)
             Divider()
-            if let failure {
+            if let failure = loadProblem ?? failure {
                 Label(failure, systemImage: "exclamationmark.triangle").foregroundStyle(.orange)
                     .fixedSize(horizontal: false, vertical: true).padding(.horizontal, 16).padding(.top, 12)
             } else if model.settingsBusy && !saving {
@@ -107,7 +127,7 @@ struct SettingsEditor: View {
                 Button("Cancel", role: .cancel) { dismiss() }.keyboardShortcut(.cancelAction).disabled(saving)
                 Button("Save") { Task { await save() } }
                     .keyboardShortcut(.defaultAction).buttonStyle(.borderedProminent)
-                    .disabled(saving || model.settingsBusy)
+                    .disabled(saving || model.settingsBusy || loadProblem != nil)
             }
             .controlSize(.large)
             .padding(16)
@@ -118,7 +138,7 @@ struct SettingsEditor: View {
     }
 
     private func save() async {
-        guard !saving, !model.settingsBusy else { return }
+        guard !saving, !model.settingsBusy, loadProblem == nil else { return }
         guard problems.isEmpty else { showProblems = true; return }
         guard Setup.installer != nil else {
             failure = "The installer is missing. Open the installed app to save your settings."
@@ -135,6 +155,7 @@ struct SettingsEditor: View {
             var values: [(String, String)] = [("RESTIC_HOST", answers.host.trimmingCharacters(in: .whitespaces)),
                                               ("BACKUP_INTERVAL_MINUTES", "\(answers.intervalMinutes)"),
                                               ("WATCHDOG_HOURS", "\(answers.watchdogHours)"),
+                                              ("PRUNE_INTERVAL_DAYS", "\(pruneIntervalDays)"),
                                               ("CHECK_SUBSET", checkSubset),
                                               ("RESTORE_TEST_FILES", "\(restoreFiles)")]
             // Retention is written only when changed, so a value such as 1y6m is not rewritten in days.

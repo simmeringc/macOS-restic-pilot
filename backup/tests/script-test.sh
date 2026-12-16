@@ -29,6 +29,9 @@ chmod +x "$HOME/.local/bin/"*
 source "$HOME/.local/bin/restic-data-config"
 LOG=$LOGDIR
 mkdir -p "$LOG"
+[[ $("$BIN_DIR/restic-data-config" show) == *"every 7 days"* ]] || fail "weekly default missing from config"
+[[ $(PRUNE_INTERVAL_DAYS=1 "$BIN_DIR/restic-data-config" show) =~ 'Prune +daily' ]] || fail "daily compaction missing from config"
+ok "config shows the default and daily compaction schedules"
 watch() { : > "$CALLS"; "$HOME/.local/bin/restic-data-watchdog"; }
 now=$(date +%s)
 
@@ -147,7 +150,7 @@ case $1 in
       print -r -- "repository mock opened"
     fi ;;
   forget)
-    [[ " $* " == *" --retry-lock=15m "* ]] || exit 7
+    [[ "$*" == "forget --retry-lock=15m --host test --group-by host --keep-within-hourly 7d --keep-within-daily 90d" ]] || exit 7
     [[ ! -e "$HOME/stale-lock" ]] || exit 11
     if [[ $MODE == forget-locked ]]; then
       print -u2 -r -- "repo already locked, waiting up to 15m0s for the lock"
@@ -156,12 +159,21 @@ case $1 in
       exit 11
     fi
     print -r -- "remove 2 snapshots" ;;
+  prune)
+    [[ "$*" == "prune --retry-lock=15m" ]] || exit 7
+    if [[ $MODE == prune-fail ]]; then
+      print -u2 -r -- "Fatal: compaction failed"
+      exit 1
+    fi
+    print -r -- "done" ;;
   stats)
     [[ "$*" == "stats --mode raw-data --json --no-lock" ]] || exit 7
     case $MODE in
       empty-stats) print -r -- '{}' ;;
       zero-stats) print -r -- '{"total_size":0}' ;;
       broken-stats) print -r -- '{"total_size":' ;;
+      wrong-stats) print -r -- '{"total_size":99,"snapshots_count":"four"}' ;;
+      negative-stats) print -r -- '{"total_size":99,"total_blob_count":-1}' ;;
       failed-stats) print -r -- '{"total_size":99}'; exit 1 ;;
       *) print -r -- '{"total_size":4096,"total_uncompressed_size":8192,"compression_space_saving":50.5,"total_blob_count":20,"snapshots_count":4}' ;;
     esac ;;
@@ -282,6 +294,8 @@ grep -q 'OK   snapshot 12345678.*1 file vanished' "$LOG/status.log" || fail "mis
 [[ $(<$LOG/last-success) != 1234 && ! -s $CALLS && ! -s $EXCLUDES ]] || fail "vanished run did not advance cleanly"
 grep -Fq -- "--exclude-file $EXCLUDES" "$HOME/commands" || fail "empty excludes was not passed to restic"
 ok "empty excludes and vanished-only errors still allow a successful snapshot"
+[[ $(wc -l < "$HOME/commands") -eq 1 ]] || fail "upgrade repeated today's combined cleanup"
+ok "today's legacy last-prune suppresses duplicate retention, compaction and stats"
 
 : > "$HOME/commands"; : > "$CALLS"; : > "$LOG/status.log"
 : > "$HOME/stale-lock"
@@ -303,17 +317,31 @@ grep -q '^Backup failed|unable to create lock in backend: repository is already 
 if grep -q 'INFO unlock' "$LOG/status.log"; then fail "live lock reported cleared"; fi
 ok "backup does not retry a live lock and surfaces the lock error"
 
-: > "$HOME/commands"; : > "$CALLS"; : > "$LOG/status.log"
-rm -f "$LOG/last-prune"
-: > "$HOME/stale-lock"
-LOCK_COUNT=12 "$BIN_DIR/restic-data-backup" || fail "daily forget+prune failed with a stale lock present"
-grep -Fq 'INFO unlock  removed 12 stale lock(s)' "$LOG/status.log" || fail "wrong unlock count"
-[[ ! -e "$HOME/stale-lock" ]] || fail "stale lock was not removed before forget+prune"
-grep -q 'OK   forget+prune  removed 2 snapshots' "$LOG/status.log" || fail "forget+prune did not succeed: $(<"$LOG/status.log")"
-grep -q 'OK   repository size 4096 bytes' "$LOG/status.log" || fail "repository size not recorded after forget+prune"
-ok "daily cleanup clears stale locks before forget+prune and passes --retry-lock"
-
+reset_day() {
+  : > "$HOME/commands"; : > "$CALLS"; : > "$LOG/status.log"
+  rm -f "$LOG/last-forget" "$LOG/last-prune"
+}
 cache="$LOG/stats-cache.json"
+yesterday=$(date -v-1d +%Y-%m-%d)
+week_ago=$(date -v-7d +%Y-%m-%d)
+expect_cleanup() {
+  local expected=$1 pruned=$2 commands
+  commands=$(awk '{print $2}' "$HOME/commands" | paste -sd ' ' -)
+  [[ $commands == "$expected" ]] || fail "expected $expected, got $commands"
+  [[ $(<$LOG/last-forget) == "$today" && $(<$LOG/last-prune) == "$pruned" ]] || fail "incorrect cleanup dates"
+  [[ ! -e "$LOG/last-cleanup-attempt" && ! -s $CALLS ]] || fail "unexpected cleanup failure"
+  [[ -s $cache && $(grep -c 'OK   repository size 4096 bytes' "$LOG/status.log") -eq 1 ]] || fail "expected one size event and cache"
+}
+reset_day
+: > "$HOME/stale-lock"
+LOCK_COUNT=12 "$BIN_DIR/restic-data-backup" || fail "day 1 failed with stale lock"
+expect_cleanup "backup unlock forget unlock prune stats" "$today"
+grep -Fq 'INFO unlock  removed 12 stale lock(s)' "$LOG/status.log" || fail "wrong unlock count"
+[[ ! -e "$HOME/stale-lock" ]] || fail "stale lock was not removed before forget"
+grep -Eq 'OK   forget  removed 2 snapshots  [0-9]+s$' "$LOG/status.log" || fail "missing retention event"
+grep -Eq 'OK   prune  [0-9]+s$' "$LOG/status.log" || fail "missing compaction event"
+ok "day 1 clears stale locks and runs separate retention and compaction with lock retries"
+
 [[ $(grep -c ' stats ' "$HOME/commands") -eq 1 ]] || fail "expected one stats measurement"
 /usr/bin/jq -e '
   (.measuredAt | fromdateiso8601 > 0) and
@@ -322,8 +350,92 @@ cache="$LOG/stats-cache.json"
 ' "$cache" >/dev/null || fail "wrong stats cache schema"
 ok "one daily stats call produces the scoped scheduled cache with all fields"
 
+reset_day
+rm -f "$cache"
+print "$yesterday" > "$LOG/last-forget"
+print "$yesterday" > "$LOG/last-prune"
+PRUNE_INTERVAL_DAYS=7 "$BIN_DIR/restic-data-backup"
+expect_cleanup "backup unlock forget stats" "$yesterday"
+"$BIN_DIR/restic-data-backup"
+expect_cleanup "backup unlock forget stats backup" "$yesterday"
+ok "day 2 records retention and storage once without compaction"
+
+PRUNE_INTERVAL_DAYS=1 "$BIN_DIR/restic-data-backup"
+expect_cleanup "backup unlock forget stats backup backup unlock prune" "$today"
+ok "shortening the interval after retention runs only the newly due compaction"
+
+reset_day
+print "$yesterday" > "$LOG/last-forget"
+print "$week_ago" > "$LOG/last-prune"
+"$BIN_DIR/restic-data-backup"
+expect_cleanup "backup unlock forget unlock prune stats" "$today"
+ok "day 8 compacts again at the default weekly boundary"
+
+reset_day
+print "$yesterday" > "$LOG/last-forget"
+print "$yesterday" > "$LOG/last-prune"
+PRUNE_INTERVAL_DAYS=1 "$BIN_DIR/restic-data-backup"
+expect_cleanup "backup unlock forget unlock prune stats" "$today"
+ok "a one-day interval runs retention and compaction on consecutive days"
+
+for marker in "$yesterday" "$(date -v+1d +%Y-%m-%d)"; do
+  reset_day
+  print "$marker" > "$LOG/last-prune"
+  PRUNE_INTERVAL_DAYS=invalid "$BIN_DIR/restic-data-backup"
+  expect_cleanup "backup unlock forget stats" "$marker"
+done
+for marker in bad-date 2099-02-30; do
+  reset_day
+  print "$marker" > "$LOG/last-prune"
+  "$BIN_DIR/restic-data-backup"
+  expect_cleanup "backup unlock forget unlock prune stats" "$today"
+done
+ok "invalid intervals fall back to weekly, future dates wait and invalid dates trigger compaction"
+
+reset_day
+print "$yesterday" > "$LOG/last-prune"
+# The marker is writable but cannot be read.
+chmod 200 "$LOG/last-prune"
+"$BIN_DIR/restic-data-backup"
+chmod 600 "$LOG/last-prune"
+expect_cleanup "backup unlock forget unlock prune stats" "$today"
+ok "an unreadable compaction date triggers a fresh compaction"
+
+# Force a seven-day span with only 167 local hours across spring forward.
+reset_day
+print 2026-03-07 > "$LOG/last-prune"
+cat > "$BIN_DIR/date" <<'MOCK'
+#!/bin/zsh
+case $1 in
+  +%Y-%m-%d) print 2026-03-14 ;;
+  +%Y-%m) print "$TEST_MONTH" ;;
+  *) exec /bin/date "$@" ;;
+esac
+MOCK
+chmod +x "$BIN_DIR/date"
+TEST_MONTH=$month TZ=America/New_York "$BIN_DIR/restic-data-backup"
+rm "$BIN_DIR/date"
+today=2026-03-14 expect_cleanup "backup unlock forget unlock prune stats" 2026-03-14
+ok "seven calendar days count as a week across daylight saving time"
+
+reset_day
+print "$week_ago" > "$LOG/last-prune"
+MODE=prune-fail "$BIN_DIR/restic-data-backup"
+[[ $(<$LOG/last-forget) == "$today" && $(<$LOG/last-prune) == "$week_ago" &&
+   $(<$LOG/last-cleanup-attempt) == "$today" ]] || fail "wrong markers after prune failed"
+grep -Fq 'FAIL prune  "Fatal: compaction failed"' "$LOG/status.log" || fail "missing prune error"
+"$BIN_DIR/restic-data-backup"
+[[ $(awk '{print $2}' "$HOME/commands" | paste -sd ' ' -) == "backup unlock forget unlock prune backup" &&
+   $(grep -c '^Cleanup failed|Fatal: compaction failed' "$CALLS") -eq 1 ]] || fail "prune failure retried, measured or alerted incorrectly"
+print "$yesterday" > "$LOG/last-cleanup-attempt"
+print "$yesterday" > "$LOG/last-forget"
+: > "$HOME/commands"; : > "$CALLS"
+"$BIN_DIR/restic-data-backup"
+expect_cleanup "backup unlock forget unlock prune stats" "$today"
+ok "a prune failure preserves retention, suppresses hourly retries and recovers the next day"
+
 for mode in empty-stats zero-stats; do
-  rm -f "$LOG/last-prune"; : > "$LOG/status.log"
+  reset_day
   MODE=$mode "$BIN_DIR/restic-data-backup" || fail "$mode backup failed"
   /usr/bin/jq -e 'del(.measuredAt) == {source:"scheduled",totalSize:0,totalUncompressedSize:0,
     compressionSpaceSaving:0,totalBlobCount:0,snapshotsCount:0}' "$cache" >/dev/null || fail "$mode defaults"
@@ -334,8 +446,8 @@ done
 ok "empty stats default to zero and only an explicit total produces a size event"
 
 cp "$cache" "$T/last-stats"
-for mode in broken-stats failed-stats; do
-  rm -f "$LOG/last-prune"; : > "$LOG/status.log"
+for mode in broken-stats wrong-stats negative-stats failed-stats; do
+  reset_day
   MODE=$mode "$BIN_DIR/restic-data-backup" || fail "$mode failed the backup"
   cmp -s "$cache" "$T/last-stats" || fail "$mode overwrote cached evidence"
   if grep -q 'repository size' "$LOG/status.log"; then fail "$mode logged an invalid measurement"; fi
@@ -344,17 +456,16 @@ for mode in broken-stats failed-stats; do
 done
 ok "invalid and failed measurements leave the last cache intact"
 
-: > "$HOME/commands"; : > "$CALLS"; : > "$LOG/status.log"
-rm -f "$LOG/last-prune"
-MODE=forget-locked "$BIN_DIR/restic-data-backup" || fail "backup run failed when forget+prune failed"
-grep -q 'FAIL forget+prune  "unable to create lock in backend: repository is already locked by PID 555 on other-mac"' "$LOG/status.log" || fail "cleanup failure reason missing: $(<"$LOG/status.log")"
+reset_day
+MODE=forget-locked "$BIN_DIR/restic-data-backup" || fail "backup run failed when forget failed"
+grep -q 'FAIL forget  "unable to create lock in backend: repository is already locked by PID 555 on other-mac"' "$LOG/status.log" || fail "cleanup failure reason missing: $(<"$LOG/status.log")"
 grep -q '^Cleanup failed|unable to create lock in backend: repository is already locked by PID 555 on other-mac\. Details in restic-' "$CALLS" || fail "cleanup alert reason missing: $(<"$CALLS")"
 ok "failed cleanup logs and alerts the real error reason"
 
-[[ $(<$LOG/last-cleanup-attempt) == "$today" && ! -e "$LOG/last-prune" ]] || fail "wrong cleanup failure markers"
+[[ $(<$LOG/last-cleanup-attempt) == "$today" && ! -e "$LOG/last-forget" && ! -e "$LOG/last-prune" ]] || fail "wrong cleanup failure markers"
 MODE=forget-locked "$BIN_DIR/restic-data-backup" || fail "second hourly run failed"
 [[ $(grep -c ' forget ' "$HOME/commands") -eq 1 && $(grep -c '^Cleanup failed' "$CALLS") -eq 1 ]] || fail "same-day cleanup retried"
-if grep -q ' stats ' "$HOME/commands"; then fail "stats ran after failed cleanup"; fi
+if grep -Eq ' (stats|prune) ' "$HOME/commands"; then fail "stats or prune ran after failed retention"; fi
 print "2000-01-01" > "$LOG/last-cleanup-attempt"
 "$BIN_DIR/restic-data-backup" || fail "next-day cleanup failed"
 [[ $(grep -c ' forget ' "$HOME/commands") -eq 2 && ! -e "$LOG/last-cleanup-attempt" && $(<$LOG/last-prune) == "$today" ]] || fail "cleanup backoff did not reset"

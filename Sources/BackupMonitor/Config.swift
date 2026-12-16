@@ -24,6 +24,7 @@ struct BackupConfig: Equatable, Sendable {
     var passwordManager: String?
     var keepHourly = "7d"
     var keepDaily = "90d"
+    var pruneIntervalDays = 7
     var checkSubset = "5%"
     var restoreTestDirectory: String
     var restoreTestFiles = 3
@@ -49,6 +50,10 @@ struct BackupConfig: Equatable, Sendable {
         passwordManager = value("PASSWORD_MANAGER")
         keepHourly = value("KEEP_HOURLY") ?? keepHourly
         keepDaily = value("KEEP_DAILY") ?? keepDaily
+        if let raw = value("PRUNE_INTERVAL_DAYS"), raw.wholeMatch(of: /[0-9]+/) != nil,
+           let days = Int(raw), (1...90).contains(days) {
+            pruneIntervalDays = days
+        }
         checkSubset = value("CHECK_SUBSET") ?? checkSubset
         restoreTestFiles = value("RESTORE_TEST_FILES").flatMap(Int.init) ?? restoreTestFiles
         watchdogHours = value("WATCHDOG_HOURS").flatMap(Int.init) ?? watchdogHours
@@ -58,6 +63,17 @@ struct BackupConfig: Equatable, Sendable {
         mirrorKeep = (value("MIRROR_KEEP") ?? "").split(separator: " ").map(String.init)
     }
 
+    /// Match valid_check_subset in install.sh without rounding near either percentage bound.
+    static func checkSubsetProblem(_ value: String) -> String? {
+        if value.wholeMatch(of: /0*(0\.[1-9][0-9]*|[1-9][0-9]?(\.[0-9]+)?|100(\.0+)?)%/) != nil ||
+            value.wholeMatch(of: /[1-9][0-9]*[KMGT]?/) != nil { return nil }
+        if let fraction = value.wholeMatch(of: /0*([1-9][0-9]*)\/0*([1-9][0-9]*)/) {
+            let part = fraction.1, total = fraction.2
+            if part.count < total.count || (part.count == total.count && part <= total) { return nil }
+        }
+        return "For the monthly check, enter 0.1% to 100%, a positive fraction up to 1 (1/10), or a positive size (500M)."
+    }
+
     enum ExcludesState: Equatable, Sendable { case readable, missing, unreadable }
 
     static func excludesState(at url: URL) -> ExcludesState {
@@ -65,6 +81,21 @@ struct BackupConfig: Equatable, Sendable {
         var info = stat()
         guard stat(path, &info) == 0 else { return errno == ENOENT ? .missing : .unreadable }
         return (info.st_mode & S_IFMT) == S_IFREG && access(path, R_OK) == 0 ? .readable : .unreadable
+    }
+
+    /// Only absent files may use setup defaults. A dangling link, directory or
+    /// invalid UTF-8 file must not be replaced with a default on save.
+    static func settingsText(at url: URL) throws -> String? {
+        switch excludesState(at: url) {
+        case .readable:
+            return try String(contentsOf: url, encoding: .utf8)
+        case .missing:
+            var info = stat()
+            if lstat(url.path(percentEncoded: false), &info) != 0 && errno == ENOENT { return nil }
+        case .unreadable:
+            break
+        }
+        throw CocoaError(.fileReadUnknown)
     }
 
     static func load(from url: URL, home: URL) -> BackupConfig {
@@ -131,7 +162,8 @@ struct BackupConfig: Equatable, Sendable {
         else if endpoint.hasPrefix("http://") { endpoint = endpoint.dropFirst(7) }
         // Only parse the authority. The bucket and prefix may contain arbitrary text.
         let authority = endpoint.prefix { !"/?#".contains($0) }
-        guard let host = URLComponents(string: "https://" + authority, encodingInvalidCharacters: false)?.host else { return false }
+        guard let host = URLComponents(string: "https://" + authority, encodingInvalidCharacters: false)?.host,
+              !host.hasPrefix("."), !host.contains("..") else { return false }
         return host == "backblazeb2.com" || host.hasSuffix(".backblazeb2.com")
     }
     /// Keychain items the backup needs for this repository: the password (unless a password file
