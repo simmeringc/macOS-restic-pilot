@@ -44,6 +44,7 @@ struct SecurityView: View {
         let items = Audit.currentItems(model.auditItems, fingerprint: current)
         Form {
             RecoveryReadiness().id(config.scope)
+            RecoveryDrillSection(config: config).id(config.scope)
             Section {
                 KeyRow(name: "Backup password", technical: "restic repository password",
                        purpose: "Encrypts your backups and unlocks them for a restore.",
@@ -217,5 +218,174 @@ private struct KeyRow: View {
             }
         }
         .padding(.vertical, 4)
+    }
+}
+
+private struct RecoveryDrillSection: View {
+    @Environment(BackupModel.self) private var model
+    let config: BackupConfig
+    private let drill = RecoveryDrill()
+    @State private var history: [RecoveryDrillRecord] = []
+    @State private var selectedFiles: [URL]?
+    @State private var confirm = false
+    @State private var task: Task<Void, Never>?
+    @State private var progress = ""
+    @State private var fraction = 0.0
+    @State private var message: String?
+
+    private var available: Bool {
+        model.localSnapshot != nil && model.restoreScope == config.scope && model.repoError == nil
+            && !model.isBackingUp && !model.recoveryRunning && model.restoreJob == nil
+    }
+
+    var body: some View {
+        Section {
+            if let latest = history.first {
+                DrillSummary(record: latest)
+            } else {
+                Text("Unverified · No drill recorded for this Mac and repository.").foregroundStyle(.secondary)
+            }
+            if let task {
+                HStack {
+                    VStack(alignment: .leading) {
+                        Text(progress).lineLimit(1).truncationMode(.middle)
+                        ProgressView(value: fraction == 0 ? nil : fraction)
+                            .progressViewStyle(.linear).accessibilityLabel("Drill progress")
+                    }
+                    Button("Cancel") { task.cancel() }
+                }
+            } else {
+                HStack {
+                    Button("Run Sample Drill…") { request(nil) }
+                    Button("Choose Files for Drill…") {
+                        let panel = NSOpenPanel()
+                        panel.canChooseDirectories = false
+                        panel.allowsMultipleSelection = true
+                        panel.prompt = "Choose Files"
+                        panel.message = "Compare these files with temporary copies from the latest snapshot."
+                        if panel.runModal() == .OK { request(panel.urls) }
+                    }
+                }
+                .disabled(!available)
+                .confirmationDialog("Download files from Backblaze B2? Download charges may apply.",
+                                    isPresented: $confirm, titleVisibility: .visible) {
+                    Button("Run Drill") { run(selectedFiles) }
+                    Button("Cancel", role: .cancel) { selectedFiles = nil }
+                }
+                if model.localSnapshot == nil || model.repoError != nil {
+                    Text("Refresh Snapshots to confirm a backup for this Mac.").foregroundStyle(.secondary)
+                }
+            }
+            if let message { Text(message).textSelection(.enabled) }
+            if let latest = history.first {
+                if latest.files.isEmpty {
+                    Text("No readable sample files found. Choose files to test.").foregroundStyle(.secondary)
+                } else {
+                    DisclosureGroup("Latest SHA-256 results (\(latest.files.count))") {
+                        ForEach(latest.files) { result in DrillFileRow(file: result) }
+                    }
+                }
+                DisclosureGroup("Drill history (\(history.count))") {
+                    ForEach(history) { record in
+                        DisclosureGroup {
+                            ForEach(record.files) { file in DrillFileRow(file: file) }
+                        } label: { DrillSummary(record: record) }
+                    }
+                }
+            }
+        } header: {
+            Text("Disaster Recovery Drill")
+        } footer: {
+            Text("Restores temporary copies from the latest snapshot and compares SHA-256 hashes with files on this Mac. The copies are deleted after the drill. Only the files tested are verified.")
+                .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+        }
+        .onAppear { loadHistory() }
+        .onDisappear { task?.cancel() }
+    }
+
+    private func loadHistory() {
+        do { history = try drill.history(scope: config.scope) }
+        catch { message = "Couldn’t read drill history. \(error.localizedDescription)" }
+    }
+
+    private func request(_ files: [URL]?) {
+        if config.isBackblaze {
+            selectedFiles = files
+            confirm = true
+        } else {
+            run(files)
+        }
+    }
+
+    private func run(_ files: [URL]?) {
+        guard task == nil, available, let snapshot = model.localSnapshot else { return }
+        message = nil
+        selectedFiles = nil
+        progress = "Selecting files…"
+        fraction = 0
+        model.recoveryRunning = true
+        task = Task {
+            defer { task = nil; model.recoveryRunning = false }
+            do {
+                let chosen: [URL]
+                if let files { chosen = files }
+                else { chosen = try await RecoveryDrill.sample(config: config, settings: CoverageSettings()) }
+                try Task.checkCancellation()
+                _ = try await drill.run(snapshot: snapshot, scope: config.scope, files: chosen) { index, file in
+                    progress = "Checking \(index + 1) of \(chosen.count) · \(file.lastPathComponent)"
+                    fraction = Double(index) / Double(chosen.count)
+                }
+                loadHistory()
+            } catch is CancellationError {
+                message = "Drill cancelled."
+            } catch {
+                message = "Couldn’t finish the drill. \(error.localizedDescription)"
+            }
+        }
+    }
+}
+
+private struct DrillSummary: View {
+    let record: RecoveryDrillRecord
+
+    var body: some View {
+        HStack {
+            switch record.status {
+            case .passed: Label("Passed", systemImage: "checkmark.circle.fill").foregroundStyle(.green)
+            case .warning: Label("Warning", systemImage: "exclamationmark.triangle.fill").foregroundStyle(.orange)
+            case .failed: Label("Failed", systemImage: "xmark.octagon.fill").foregroundStyle(.red)
+            }
+            Text("\(record.verified) of \(record.files.count) verified")
+            Spacer()
+            Text("\(record.snapshotID) · \(record.date.formatted(date: .abbreviated, time: .shortened))")
+                .font(.caption).monospacedDigit().foregroundStyle(.secondary)
+        }
+    }
+}
+
+private struct DrillFileRow: View {
+    let file: RecoveryDrillRecord.FileResult
+
+    private var outcome: String {
+        switch file.outcome {
+        case .matched: "Matched"
+        case .localChanged: "Changed locally since snapshot"
+        case .mismatch: "SHA-256 mismatch"
+        case .missingInSnapshot: "Missing in snapshot"
+        case .unreadableLocal: "Local file unreadable"
+        case .restoreError(let message): "Restore failed · \(message)"
+        }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Text(file.path).lineLimit(1).truncationMode(.middle).help(file.path)
+            Text("\(outcome) · \(Format.bytes(file.bytesRestored)) · \(Format.duration(file.duration))")
+                .font(.caption)
+            if let restored = file.restoredDigest {
+                Text("SHA-256 prefixes · restored \(restored) · local \(file.localDigest ?? "unavailable")")
+                    .font(.caption.monospaced()).foregroundStyle(.secondary)
+            }
+        }.textSelection(.enabled).padding(.vertical, 2)
     }
 }
