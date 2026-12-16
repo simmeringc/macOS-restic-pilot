@@ -34,7 +34,7 @@ Use four explicit plain-language states throughout Coverage (`BackupTree`, `Reco
 - Nested configured roots (e.g., `Projects/Important`) must mark their ancestor navigation path and included descendants accurately.
 - Directory enumeration failures must surface as unreadable rather than silently appearing empty.
 - Excluded/Pending filters must preserve ancestor hierarchy so collapsed matches remain reachable.
-- Selecting an exclusion rule uses a clearly labeled **Highlight** toggle (no cryptic unlabeled icons), automatically starts the cancellable scan when uncounted (while keeping Coverage zero-scan on open), highlights matches side-by-side in the tree, and offers previous/next match navigation with reveal/scroll. Clicking **Edit Rules…** opens **Settings** inline with **Skip rules** expanded (no pop-out editor sheet).
+- Selecting an exclusion rule uses a clearly labeled **Highlight** toggle (no cryptic unlabeled icons), starts a cancellable focused search (with its own 100k-entry budget alongside the on-demand 400k breadth-first count, while keeping Coverage zero-scan on open), highlights matches side-by-side in the tree, and retries reveal/scroll until the virtualized row appears. When a rule has no highlightable matches (empty on disk, shadowed by a broader rule or `CACHEDIR.TAG`, negated by `!`, symlink/socket/spelling obstacle, scan-limited, or path unavailable), show a clear dismissible in-list banner explaining why. Clicking **Edit Rules…** opens **Settings** inline with **Skip rules** expanded (no pop-out editor sheet).
 - Make the 400k-entry exclusion count scan on-demand, cached with a timestamp, invalidated on rule edits, and mark truncated counts on affected rows.
 
 ## Snapshots and Restore
