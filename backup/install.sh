@@ -165,7 +165,7 @@ load_config() {
   out=$(BACKUP_MONITOR_CONFIG_DIR=$(at "$CONFIG_DIR") /bin/zsh -c '
     source "$1" >/dev/null || exit 1
     for k in RESTIC_REPOSITORY RESTIC_HOST RESTIC_BIN RESTIC_PASSWORD_FILE KEYCHAIN_REPO_PASSWORD KEYCHAIN_B2_KEY_ID KEYCHAIN_B2_KEY \
-             RESTORE_TEST_DIR RESTORE_TEST_FILES MIRROR_DIR KEEP_HOURLY KEEP_DAILY CHECK_SUBSET WATCHDOG_HOURS BACKUP_INTERVAL_MINUTES; do
+             RESTORE_TEST_DIR RESTORE_TEST_FILES MIRROR_DIR KEEP_HOURLY KEEP_DAILY PRUNE_INTERVAL_DAYS CHECK_SUBSET WATCHDOG_HOURS BACKUP_INTERVAL_MINUTES; do
       print -r -- "$k=${(P)k-}"
     done' _ "$SRC/bin/restic-data-config") || return 1
   local line
@@ -178,6 +178,17 @@ load_config() {
 
 # s3: and b2: repositories read a storage key from Keychain; local, sftp: and rest: ones do not.
 needs_storage_key() { [[ $CFG_RESTIC_REPOSITORY == (s3|b2):* ]]; }
+
+# Match BackupConfig.checkSubsetProblem. Compare decimal digits directly so
+# rounding and integer overflow cannot turn an out-of-range input into a valid one.
+valid_check_subset() {
+  local value=$1
+  [[ $value =~ '^0*(0\.[1-9][0-9]*|[1-9][0-9]?(\.[0-9]+)?|100(\.0+)?)%$' ]] && return 0
+  [[ $value =~ '^[1-9][0-9]*[KMGT]?$' ]] && return 0
+  [[ $value =~ '^0*([1-9][0-9]*)/0*([1-9][0-9]*)$' ]] || return 1
+  local part=$match[1] total=$match[2]
+  (( ${#part} < ${#total} )) || { (( ${#part} == ${#total} )) && [[ $part < $total || $part == $total ]]; }
+}
 
 check_config() {
   local file=$(at "$CONFIG_DIR/config") errors=0 n=0 line
@@ -203,7 +214,8 @@ check_config() {
     raw=${(P)${:-CFG_$name}}
     [[ $raw =~ '^([0-9]+[yYmMwWdDhH])+$' ]] || { print -u2 "  error: $name \"$raw\" is not a duration like 7d, 12w or 1y6m"; errors=1; }
   done
-  [[ $CFG_CHECK_SUBSET =~ '^([0-9]+(\.[0-9]+)?%|[0-9]+/[0-9]+|[0-9]+[KMGT]?)$' ]] || { print -u2 "  error: CHECK_SUBSET \"$CFG_CHECK_SUBSET\" is not a percentage like 5%"; errors=1; }
+  [[ $CFG_PRUNE_INTERVAL_DAYS == <1-90> ]] || { print -u2 "  error: PRUNE_INTERVAL_DAYS \"$CFG_PRUNE_INTERVAL_DAYS\" must be a whole number from 1 to 90"; errors=1; }
+  valid_check_subset "$CFG_CHECK_SUBSET" || { print -u2 "  error: CHECK_SUBSET \"$CFG_CHECK_SUBSET\" must be 0.1% to 100%, a positive fraction up to 1 (1/10), or a positive size (500M)"; errors=1; }
   [[ $CFG_RESTORE_TEST_FILES == <1-1000> ]] || { print -u2 "  error: RESTORE_TEST_FILES \"$CFG_RESTORE_TEST_FILES\" is not a number from 1 to 1000"; errors=1; }
   [[ $CFG_WATCHDOG_HOURS == <1-720> ]] || { print -u2 "  error: WATCHDOG_HOURS \"$CFG_WATCHDOG_HOURS\" is not a number of hours from 1 to 720"; errors=1; }
   [[ $CFG_INTERVAL_GIVEN == <5-1440> ]] || { print -u2 "  error: BACKUP_INTERVAL_MINUTES \"$CFG_INTERVAL_GIVEN\" is not a number of minutes from 5 to 1440"; errors=1; }

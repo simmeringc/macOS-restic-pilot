@@ -125,6 +125,30 @@ for bad in 'BACKUP_INTERVAL_MINUTES="2"' 'KEEP_DAILY="ninety"' 'WATCHDOG_HOURS="
 done
 ok "bad settings are refused with the key that is wrong"
 
+cp "$CONF/config" "$STAGE/config.good"
+for key in PRUNE_INTERVAL_DAYS CHECK_SUBSET; do
+  if [[ $key == PRUNE_INTERVAL_DAYS ]]; then
+    invalid=(0 91 abc +2 1.5)
+    valid=(1 7 90)
+  else
+    invalid=(0% 0.05% 100.1% 150% -1% 1.% 0/5 6/5 10/9 1/0 1/2/3 0 0M 01M 1.5G 1GB 1m)
+    valid=(0.1% 0.5% 5% 99.99% 100% 100.0% 1/10 5/5 1 2K 500M 3G 1T)
+  fi
+  for value in $invalid; do
+    cp "$STAGE/config.good" "$CONF/config"
+    print -r -- "$key=\"$value\"" >> "$CONF/config"
+    if out=$(inst install --dry-run 2>&1); then fail "$key accepted $value"; fi
+    [[ $out == *"error: $key "* ]] || fail "wrong failure for $key=$value: $out"
+  done
+  for value in $valid; do
+    cp "$STAGE/config.good" "$CONF/config"
+    print -r -- "$key=\"$value\"" >> "$CONF/config"
+    out=$(inst install --dry-run 2>&1) || fail "$key rejected $value: $out"
+  done
+  ok "$key accepts valid values and rejects invalid formats and bounds"
+done
+cp "$STAGE/config.good" "$CONF/config"
+
 sed -i '' -e 's|^RESTIC_REPOSITORY=.*|RESTIC_REPOSITORY="/Volumes/Backup/restic"|' "$CONF/config"
 out=$(inst install 2>&1) || fail "a local repository was refused: $out"
 [[ $(BACKUP_MONITOR_CONFIG_DIR=$CONF "$STAGE$HOME/.local/bin/restic-data-config") != *"Storage key"* ]] || fail "a local repository should need no storage key"

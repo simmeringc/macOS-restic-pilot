@@ -23,6 +23,7 @@ source "$BM_CONFIG" || { return 1 2>/dev/null || exit 1; }
 : ${KEYCHAIN_B2_KEY:=restic-data-b2-key}
 : ${KEEP_HOURLY:=7d}
 : ${KEEP_DAILY:=90d}
+: ${PRUNE_INTERVAL_DAYS:=7}
 : ${CHECK_SUBSET:=5%}
 : ${RESTORE_TEST_DIR:=$HOME/.config}
 : ${RESTORE_TEST_FILES:=3}
@@ -63,6 +64,13 @@ if [[ "$ZSH_EVAL_CONTEXT" == toplevel ]]; then
   esac
   show "Schedule" "a backup every $BACKUP_INTERVAL_MINUTES minutes"
   show "Keep" "hourly for $KEEP_HOURLY, daily for $KEEP_DAILY"
+  if [[ $PRUNE_INTERVAL_DAYS != <1-90> ]]; then
+    show "Prune" "every 7 days (invalid PRUNE_INTERVAL_DAYS)"
+  elif [[ $PRUNE_INTERVAL_DAYS == <1-1> ]]; then
+    show "Prune" "daily"
+  else
+    show "Prune" "every $PRUNE_INTERVAL_DAYS days"
+  fi
   show "Monthly check" "$CHECK_SUBSET of the data"
   show "Restore test" "$RESTORE_TEST_FILES files under $RESTORE_TEST_DIR"
   show "Watchdog" "alerts after $WATCHDOG_HOURS hours without a backup"

@@ -38,6 +38,10 @@ BACKUP_INTERVAL_MINUTES="60"
 KEEP_HOURLY="7d"
 KEEP_DAILY="90d"
 
+# Retention runs daily. Compact the repository to reclaim space every 1–90 days.
+# Set 1 to prune daily or 7 to compact weekly.
+PRUNE_INTERVAL_DAYS="7"
+
 # Monthly integrity check: how much of the data restic downloads and verifies.
 CHECK_SUBSET="5%"
 
