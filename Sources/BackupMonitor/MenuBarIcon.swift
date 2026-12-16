@@ -2,8 +2,7 @@ import AppKit
 
 /// The menu bar icon: a cloud with an upward arrow, plus a colored mark when something needs attention.
 /// Healthy is a plain template image, so macOS tints it exactly like other menu bar icons.
-/// The mark is a dot, except for two states that must not rely on color alone: a warning is an
-/// orange triangle and late is a yellow dot with clock hands, so orange and yellow cannot be mixed up.
+/// Each non-healthy state has its own shape so the mark also works without color.
 @MainActor
 enum MenuBarIcon {
     static let mask: NSImage? = Bundle.main.url(forResource: "MenuBarCloud", withExtension: "pdf")
@@ -18,13 +17,15 @@ enum MenuBarIcon {
         return image
     }
 
-    private enum Shape { case dot, triangle, clock }
+    private enum Shape { case dot, triangle, clock, cross, ring }
 
     private static func shape(_ health: BackupModel.Health) -> Shape {
         switch health {
         case .warning: .triangle
         case .late: .clock
-        default: .dot
+        case .failing: .cross
+        case .unknown: .ring
+        case .running, .healthy: .dot
         }
     }
 
@@ -74,7 +75,22 @@ enum MenuBarIcon {
                 NSGraphicsContext.current?.compositingOperation = .sourceOver
                 dot.setFill()
                 dot.setStroke()
-                outline.fill()
+                if shape == .cross {
+                    let cross = NSBezierPath()
+                    for direction: CGFloat in [-1, 1] {
+                        cross.move(to: NSPoint(x: center.x - 2.3, y: center.y - direction * 2.3))
+                        cross.line(to: NSPoint(x: center.x + 2.3, y: center.y + direction * 2.3))
+                    }
+                    cross.lineWidth = 2.1
+                    cross.lineCapStyle = .round
+                    cross.stroke()
+                } else if shape == .ring {
+                    let hollow = NSBezierPath(ovalIn: outline.bounds.insetBy(dx: 0.8, dy: 0.8))
+                    hollow.lineWidth = 1.6
+                    hollow.stroke()
+                } else {
+                    outline.fill()
+                }
                 if shape == .triangle { outline.stroke() }   // rounds the corners
                 if shape == .clock {
                     // Clock hands: minute hand up, hour hand right.
@@ -95,10 +111,10 @@ enum MenuBarIcon {
         return image
     }
 
-    /// The outline of the mark: a circle, or an upward triangle with softened corners.
+    /// The knockout around the mark follows a circle or the warning triangle.
     private static func markPath(_ shape: Shape, center: NSPoint, radius: CGFloat) -> NSBezierPath {
         switch shape {
-        case .dot, .clock:
+        case .dot, .clock, .cross, .ring:
             return NSBezierPath(ovalIn: NSRect(x: center.x - radius, y: center.y - radius, width: radius * 2, height: radius * 2))
         case .triangle:
             // Inset by half the corner-rounding stroke so the tip and corners stay inside the icon.

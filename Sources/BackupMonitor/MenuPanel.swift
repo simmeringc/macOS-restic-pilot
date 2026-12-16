@@ -3,6 +3,10 @@ import SwiftUI
 /// The panel that drops down from the menu bar icon.
 struct MenuPanel: View {
     var onDismiss: () -> Void = {}
+    var availableHeight: CGFloat = .infinity
+    @State private var detailsExpanded = false
+    @State private var statusHeight: CGFloat = 300
+    @State private var footerHeight: CGFloat = 96
     @Environment(BackupModel.self) private var model
     @Environment(\.openWindow) private var openWindow
 
@@ -25,7 +29,31 @@ struct MenuPanel: View {
         .disabled(model.settingsBusy)
     }
 
+    // Keep actions outside the scrolling region. The controller pins the panel to
+    // the clicked screen, which may have less room than the main display.
     private var status: some View {
+        let inset: CGFloat = 16
+        return VStack(spacing: 0) {
+            ScrollView {
+                statusContent
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .onGeometryChange(for: CGFloat.self) { ceil($0.size.height) } action: { statusHeight = $0 }
+            }
+            .scrollBounceBehavior(.basedOnSize)
+            .frame(height: min(statusHeight, max(1, availableHeight - footerHeight - 2 * inset)))
+            VStack(spacing: 14) {
+                Divider()
+                actions
+            }
+            .padding(.top, 14)
+            .fixedSize(horizontal: false, vertical: true)
+            .onGeometryChange(for: CGFloat.self) { ceil($0.size.height) } action: { footerHeight = $0 }
+        }
+        .padding(inset)
+        .frame(width: 368)
+    }
+
+    private var statusContent: some View {
         VStack(alignment: .leading, spacing: 14) {
             HStack(spacing: 12) {
                 StatusCloud(health: model.health, height: 29).accessibilityHidden(true)
@@ -43,26 +71,45 @@ struct MenuPanel: View {
             }
             if let job = model.restoreJob, job.phase == .restoring { RestoreProgressRow(job: job) }
             if let message = model.attention ?? model.issues.first?.summary {
-                Button {
-                    model.requestedSection = model.attentionSection
-                    openMainWindow()
-                } label: {
-                    Label(message, systemImage: "exclamationmark.triangle")
-                        .multilineTextAlignment(.leading).fixedSize(horizontal: false, vertical: true)
-                }
-                .buttonStyle(.link)
+                attentionBanner(message)
+                    .onDisappear { detailsExpanded = false }
+                    .onChange(of: message) { detailsExpanded = false }
             }
             Divider()
             facts
-            Divider()
-            actions
         }
-        .padding(16)
-        .frame(width: 368)
+    }
+
+    private func attentionBanner(_ message: String) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Label(Format.attentionSummary(message), systemImage: "exclamationmark.triangle")
+                .lineLimit(3).fixedSize(horizontal: false, vertical: true)
+            HStack {
+                Button("Open \(model.attentionSection.rawValue)") {
+                    if model.attentionSection == .activity { model.activityDay = nil }
+                    model.requestedSection = model.attentionSection
+                    openMainWindow()
+                }
+                Spacer()
+                Button(detailsExpanded ? "Hide details" : "Show details") { detailsExpanded.toggle() }
+            }
+            .buttonStyle(.link)
+            if detailsExpanded {
+                ScrollView {
+                    Text(verbatim: message)
+                        .textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(8)
+                }
+                .frame(height: 88)
+                .background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: 6))
+            }
+        }
+        .font(.callout)
     }
 
     private var nextBackup: String {
-        if model.schedulePending { return "Schedule update pending" }
+        if model.schedulePending { return "Update pending" }
         if model.isBackingUp {
             let interval = BackupConfig.intervalLength(Paths.config.backupIntervalMinutes)
             return "\(interval.capitalizedFirst) after this run"
@@ -187,27 +234,36 @@ private struct FactRow: View {
 /// indeterminate bar (runs started before progress reporting existed write no progress file).
 struct RunningProgress: View {
     var showFileSizes = false
+    var showPhaseTitle = true
     @Environment(BackupModel.self) private var model
 
-    private var waitingText: String {
-        if let start = model.lastStart, let saved = model.lastSuccess, saved >= start {
-            return "Snapshot saved. Finishing backup…"
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            if let marker = model.currentPhase {
+                if showPhaseTitle { Text(marker.phase.label).font(.callout.weight(.semibold)) }
+                PhaseTiming(marker: marker, capture: model.lastSavedBackup?.date ?? model.lastSuccess)
+            }
+            if let progress = model.progress {
+                ProgressSummary(progress: progress, showFileSizes: showFileSizes, showElapsed: model.currentPhase == nil)
+            } else {
+                ProgressView().progressViewStyle(.linear)
+                if model.currentPhase == nil {
+                    Text(model.runStartedAt.map { "Started \(Format.clock($0)). Waiting for progress…" } ?? "Waiting for backup status…")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+            }
         }
-        if let start = model.runStartedAt {
-            return "Started \(Format.clock(start)). Waiting for progress…"
-        }
-        return "Preparing backup…"
     }
+}
+
+struct PhaseTiming: View {
+    let marker: CurrentPhase
+    let capture: Date?
 
     var body: some View {
-        if let progress = model.progress {
-            ProgressSummary(progress: progress, showFileSizes: showFileSizes)
-        } else {
-            VStack(alignment: .leading, spacing: 6) {
-                ProgressView().progressViewStyle(.linear)
-                Text(waitingText)
-                    .font(.caption).foregroundStyle(.secondary)
-            }
+        TimelineView(.periodic(from: .now, by: 1)) { tick in
+            Text("\(Format.duration(marker.elapsed(at: tick.date))) elapsed · \(capture.map { "Last capture \(Format.clock($0))" } ?? "No capture yet")")
+                .font(.caption).monospacedDigit().foregroundStyle(.secondary)
         }
     }
 }
@@ -216,6 +272,7 @@ struct RunningProgress: View {
 struct ProgressSummary: View {
     let progress: LiveProgress
     var showFileSizes = false
+    var showElapsed = true
 
     var body: some View {
         VStack(alignment: .leading, spacing: 7) {
@@ -235,7 +292,7 @@ struct ProgressSummary: View {
             HStack {
                 Text(progress.fileCount)
                 Spacer()
-                if let elapsed = progress.secondsElapsed, elapsed > 0 {
+                if showElapsed, let elapsed = progress.secondsElapsed, elapsed > 0 {
                     Text("\(Format.duration(TimeInterval(elapsed))) elapsed").foregroundStyle(.secondary)
                 }
             }

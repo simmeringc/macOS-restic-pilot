@@ -1,8 +1,62 @@
-import CoreGraphics
+import AppKit
 import Testing
 @testable import BackupMonitor
 
 @Suite struct MenuBarPlacementTests {
+    private let states: [BackupModel.Health] = [.healthy, .running, .warning, .late, .failing, .unknown]
+
+    @MainActor @Test func allStatusIconsDifferWithoutColor() throws {
+        var shapes = Set<[Bool]>()
+        for state in states {
+            let image = MenuBarIcon.image(for: state)
+            #expect(image.isTemplate == (state == .healthy))
+            let rep = try #require(image.tiffRepresentation.flatMap(NSBitmapImageRep.init(data:)))
+            var mask: [Bool] = []
+            for y in 0..<rep.pixelsHigh {
+                for x in 0..<rep.pixelsWide {
+                    mask.append((rep.colorAt(x: x, y: y)?.alphaComponent ?? 0) > 0.5)
+                }
+            }
+            #expect(shapes.insert(mask).inserted, "Duplicate icon shape for \(state)")
+        }
+    }
+
+    @Test func tooltipReflectsHealthAndEveryActivePhase() {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        for state in states {
+            let idle = MenuBarController.tooltip(health: state, phase: nil, lastSuccess: nil, now: now)
+            #expect(idle == "Restic Pilot — " + state.title)
+            let recent = MenuBarController.tooltip(health: state, phase: nil, lastSuccess: now.addingTimeInterval(-20), now: now)
+            #expect(recent == idle + " · Last backup just now")
+            for phase in CurrentPhase.Phase.allCases {
+                let marker = CurrentPhase(phase: phase, startedAt: now)
+                let tip = MenuBarController.tooltip(health: state, phase: marker, lastSuccess: nil, now: now)
+                #expect(tip.contains(phase.label))
+                if state == .running { #expect(tip == "Restic Pilot — Backing up: " + phase.label) }
+                else { #expect(tip.hasPrefix(idle)) }
+            }
+        }
+    }
+
+    @Test func shortPanelUsesTheSameLimitAsTheWindow() {
+        let screen = ScreenMetrics(frame: CGRect(x: 0, y: 0, width: 800, height: 480),
+                                   visibleFrame: CGRect(x: 0, y: 40, width: 800, height: 410))
+        let anchor = MenuBarPlacement.Anchor(screen: screen, centerX: 400, topY: 444)
+        let frame = MenuBarPlacement.frame(for: anchor, contentSize: CGSize(width: 368, height: 900))
+        #expect(anchor.availableHeight == frame.height)
+        #expect(frame.minY >= 40 + MenuBarPlacement.margin)
+    }
+
+    @Test func errorSummaryBoundsLongLinesAndURLs() {
+        let message = "Backup failed.\n\n  " + String(repeating: "https://example.invalid/long-path/", count: 500)
+        let summary = Format.attentionSummary(message)
+        #expect(summary.count <= 121)
+        #expect(summary.hasPrefix("Backup failed. https://"))
+        #expect(summary.hasSuffix("…"))
+        #expect(Format.attentionSummary("Short error") == "Short error")
+    }
+
+
     /// Built-in 16" MacBook Pro (33 pt notched menu bar, bottom Dock absent for clean math).
     private let builtIn = ScreenMetrics(
         frame: CGRect(x: 0, y: 0, width: 1728, height: 1117),

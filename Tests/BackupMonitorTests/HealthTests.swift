@@ -5,6 +5,48 @@ import Testing
 /// The menu bar dot: any backup that lost files, whether unreadable or deleted mid-read, is a
 /// warning (orange, "Last backup had warnings"), and lists show it as one with the details kept.
 @Suite struct HealthRules {
+    @Test func phaseLabelsAndElapsedTime() {
+        let labels = ["Mirroring configs", "Checking files", "Snapshot saved · Cleaning up",
+                      "Snapshot saved · Compressing repository", "Measuring storage",
+                      "Checking repository integrity", "Running restore test"]
+        #expect(CurrentPhase.Phase.allCases.map(\.label) == labels)
+        let marker = CurrentPhase(phase: .check, startedAt: now)
+        #expect(marker.elapsed(at: now.addingTimeInterval(95)) == 95)
+        #expect(marker.elapsed(at: now.addingTimeInterval(-5)) == 0)
+    }
+
+    @Test func nextBackupUsesEvidenceForMissingAndDueRuns() {
+        func next(pending: Bool = false, running: Bool = false, loaded: Bool = true, date: Date? = nil) -> (String, String) {
+            Format.nextBackup(pending: pending, running: running, loaded: loaded, next: date, interval: "an hour", now: now)
+        }
+        #expect(next(pending: true, running: true) == ("Update pending", "Open Schedule to apply the new interval."))
+        #expect(next(running: true) == ("After this one", "An hour after this run finishes"))
+        #expect(next() == ("Pending", "Runs after the first backup finishes."))
+        #expect(next(loaded: false) == ("Unavailable", "Backup schedule is not loaded. Check Schedule."))
+        #expect(next(date: now).0 == "Due now")
+        #expect(next(date: now.addingTimeInterval(-1)).0 == "Due now")
+        #expect(next(date: now.addingTimeInterval(1)).0 == "In under a minute")
+    }
+
+    @Test func recoveryDistinguishesCaptureFromRepositoryConfirmation() throws {
+        let saved = try run("2026-10-01 10:00 OK   snapshot abcdef12  1 new, 0 changed  +0 bytes  1s")
+        let snapshot = Snapshot(id: "0123456789", shortID: "01234567", time: now,
+                                hostname: "my-mac", paths: [], tags: nil, summary: nil)
+        let refreshed = now.addingTimeInterval(600)
+        let fresh = Format.recovery(snapshot: snapshot, saved: saved, lastSuccess: saved.date, loadedAt: refreshed, failed: false)
+        #expect(fresh.capture == "Snapshot 01234567 · Captured \(Format.clock(now))")
+        #expect(fresh.refresh == "Repository refreshed \(Format.clock(refreshed))")
+        let stale = Format.recovery(snapshot: snapshot, saved: nil, lastSuccess: nil, loadedAt: refreshed, failed: true)
+        #expect(stale.capture == fresh.capture)
+        #expect(stale.refresh == "Refresh failed · Last confirmed \(Format.clock(refreshed))")
+        let local = Format.recovery(snapshot: nil, saved: saved, lastSuccess: saved.date, loadedAt: nil, failed: false)
+        #expect(local.capture == "Snapshot abcdef12 · Captured \(Format.clock(saved.date))")
+        #expect(local.refresh == "Repository not yet refreshed")
+        let empty = Format.recovery(snapshot: nil, saved: nil, lastSuccess: nil, loadedAt: nil, failed: true)
+        #expect(empty.capture == "No snapshot ID recorded")
+        #expect(empty.refresh == "Refresh failed · No confirmed refresh")
+    }
+
     @Test func heartbeatHasItsOwnResolutionStream() throws {
         let failure = try run("2026-10-01 10:00 WARN heartbeat delivery failed")
         let unrelated = try run("2026-10-01 10:01 OK   heartbeat-other")

@@ -83,10 +83,40 @@ extension RunRecord {
 }
 
 enum Format {
-    static func relative(_ date: Date?) -> String {
+    static func attentionSummary(_ message: String) -> String {
+        let prefix = message.prefix(120)
+        let compact = prefix.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+        return compact + (prefix.endIndex == message.endIndex ? "" : "…")
+    }
+
+    static func nextBackup(pending: Bool, running: Bool, loaded: Bool, next: Date?,
+                           interval: String, now: Date) -> (value: String, detail: String) {
+        if pending { return ("Update pending", "Open Schedule to apply the new interval.") }
+        if running { return ("After this one", "\(interval.capitalizedFirst) after this run finishes") }
+        guard let next else {
+            return loaded ? ("Pending", "Runs after the first backup finishes.")
+                          : ("Unavailable", "Backup schedule is not loaded. Check Schedule.")
+        }
+        return (next <= now ? "Due now" : relative(next, now: now),
+                "\(clock(next)) · \(interval) after the last run finished")
+    }
+
+    static func recovery(snapshot: Snapshot?, saved: RunRecord?, lastSuccess: Date?,
+                         loadedAt: Date?, failed: Bool) -> (capture: String, refresh: String) {
+        let id = snapshot?.shortID ?? saved?.snapshot
+        let partial = id != nil && id == saved?.snapshot && saved?.outcome == .warn && saved?.onlyVanishedFiles != true
+        let name = partial ? "Partial snapshot" : "Snapshot"
+        let captured = snapshot?.time ?? (partial ? saved?.date : lastSuccess)
+        let capture = id.map { "\(name) \($0)" } ?? "No snapshot ID recorded"
+        let refresh = loadedAt.map { "Repository refreshed \(clock($0))" } ?? "Repository not yet refreshed"
+        return (capture + (captured.map { " · Captured \(clock($0))" } ?? ""),
+                failed ? "Refresh failed · " + (loadedAt.map { "Last confirmed \(clock($0))" } ?? "No confirmed refresh") : refresh)
+    }
+
+    static func relative(_ date: Date?, now: Date = .now) -> String {
         guard let date else { return "Never" }
-        if abs(date.timeIntervalSinceNow) < 60 { return date > .now ? "In under a minute" : "Just now" }
-        return date.formatted(.relative(presentation: .named))
+        if abs(date.timeIntervalSince(now)) < 60 { return date > now ? "In under a minute" : "Just now" }
+        return Date.AnchoredRelativeFormatStyle(anchor: date, presentation: .named).format(now)
             .replacingOccurrences(of: "in ", with: "In ", options: .anchored)
     }
 

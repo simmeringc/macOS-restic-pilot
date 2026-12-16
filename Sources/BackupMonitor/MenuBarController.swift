@@ -46,6 +46,9 @@ enum MenuBarPlacement {
         let screen: ScreenMetrics
         let centerX: CGFloat
         let topY: CGFloat
+        var availableHeight: CGFloat {
+            max(1, min(topY, screen.visibleFrame.maxY) - screen.visibleFrame.minY - MenuBarPlacement.margin)
+        }
     }
 
     static func anchor(
@@ -209,21 +212,33 @@ final class MenuBarController: NSObject, NSWindowDelegate {
         NSWorkspace.shared.notificationCenter.removeObserver(self)
     }
 
+    nonisolated static func tooltip(health: BackupModel.Health, phase: CurrentPhase?,
+                                    lastSuccess: Date?, now: Date) -> String {
+        var text = "Restic Pilot — " + health.title
+        if let phase {
+            if health == .running { return "Restic Pilot — Backing up: " + phase.phase.label }
+            text += " · " + phase.phase.label
+        } else if let lastSuccess {
+            text += " · Last backup " + Format.relative(lastSuccess, now: now).lowercased()
+        }
+        return text
+    }
+
     private func observeHealth() {
-        let health = withObservationTracking {
-            model.health
+        let (health, description) = withObservationTracking {
+            let health = model.health
+            let description = Self.tooltip(health: health, phase: model.currentPhase,
+                                           lastSuccess: model.lastSuccess, now: model.refreshedAt ?? .now)
+            return (health, description)
         } onChange: { [weak self] in
             Task { @MainActor [weak self] in self?.observeHealth() }
         }
-        updateIcon(for: health)
-    }
-
-    private func updateIcon(for health: BackupModel.Health) {
         guard let button = statusItem.button else { return }
         let image = MenuBarIcon.image(for: health)
-        image.accessibilityDescription = health.title
+        image.accessibilityDescription = description
         button.image = image
-        button.setAccessibilityLabel(health.title)
+        button.toolTip = description
+        button.setAccessibilityLabel(description)
     }
 
     private func observeSystemEvents() {
@@ -278,7 +293,7 @@ final class MenuBarController: NSObject, NSWindowDelegate {
 
     private func open(at anchor: MenuBarPlacement.Anchor) {
         activeAnchor = anchor
-        installContent()
+        installContent(availableHeight: anchor.availableHeight)
 
         if let host = hostingView {
             host.layoutSubtreeIfNeeded()
@@ -315,11 +330,12 @@ final class MenuBarController: NSObject, NSWindowDelegate {
         }
     }
 
-    private func installContent() {
+    private func installContent(availableHeight: CGFloat) {
         teardownContent()
         let root = MenuPanelContainer(
             model: model,
             cornerRadius: Self.cornerRadius,
+            availableHeight: availableHeight,
             onDismiss: { [weak self] in self?.close() },
             onSizeChange: { [weak self] size in self?.applyFrame(for: size) }
         )
@@ -443,11 +459,12 @@ private final class MenuBarPanel: NSPanel {
 private struct MenuPanelContainer: View {
     let model: BackupModel
     let cornerRadius: CGFloat
+    let availableHeight: CGFloat
     let onDismiss: () -> Void
     let onSizeChange: (CGSize) -> Void
 
     var body: some View {
-        MenuPanel(onDismiss: onDismiss)
+        MenuPanel(onDismiss: onDismiss, availableHeight: availableHeight)
             .environment(model)
             .fixedSize(horizontal: false, vertical: true)
             .overlay(

@@ -6,6 +6,8 @@ struct OverviewView: View {
     private static var interval: String { BackupConfig.intervalLength(Paths.config.backupIntervalMinutes) }
 
     var body: some View {
+        let next = Format.nextBackup(pending: model.schedulePending, running: model.isBackingUp,
+                                     loaded: model.backupJob.loaded, next: model.nextRun, interval: Self.interval, now: .now)
         ScrollView {
             VStack(alignment: .leading, spacing: 20) {
                 statusCard
@@ -13,15 +15,7 @@ struct OverviewView: View {
                     GridRow {
                         StatCard(title: model.lastSavedIncomplete ? "Last successful backup" : "Last backup", value: Format.relative(model.lastSuccess),
                                  detail: Format.clock(model.lastSuccess), symbol: "clock.arrow.circlepath")
-                        if model.schedulePending {
-                            StatCard(title: "Next backup", value: "Update pending",
-                                     detail: "Open Schedule to apply the new interval.", symbol: "calendar.badge.clock")
-                        } else {
-                            StatCard(title: "Next backup", value: model.isBackingUp ? "After this one" : Format.relative(model.nextRun),
-                                     detail: model.isBackingUp ? "\(Self.interval.capitalizedFirst) after this run finishes"
-                                         : "\(Format.clock(model.nextRun)) · \(Self.interval) after the last run finished",
-                                     symbol: "calendar.badge.clock")
-                        }
+                        StatCard(title: "Next backup", value: next.value, detail: next.detail, symbol: "calendar.badge.clock")
                     }
                     GridRow {
                         StatCard(title: "Restore test", value: model.lastTest.map { $0.shownOutcome.label } ?? "Not yet",
@@ -43,7 +37,9 @@ struct OverviewView: View {
     }
 
     private var statusCard: some View {
-        GroupBox {
+        let recovery = Format.recovery(snapshot: model.localSnapshot, saved: model.lastSavedBackup, lastSuccess: model.lastSuccess,
+                                       loadedAt: model.repositoryLoadedAt, failed: model.repoError != nil)
+        return GroupBox {
             VStack(alignment: .leading, spacing: 14) {
                 HStack(spacing: 14) {
                     StatusCloud(health: model.health, height: 44)
@@ -55,13 +51,20 @@ struct OverviewView: View {
                     Button { legend.toggle() } label: { Label("Icon guide", systemImage: "questionmark.circle").labelStyle(.iconOnly) }
                         .popover(isPresented: $legend) { IconLegend(current: model.health).padding().frame(width: 410) }
                 }
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(recovery.capture).font(.callout.weight(.medium)).textSelection(.enabled)
+                    Text(recovery.refresh).font(.caption).foregroundStyle(.secondary)
+                }
+                .monospacedDigit()
                 HStack {
                     Button(model.startingBackup ? "Starting…" : "Back Up Now") { Task { await model.backUpNow() } }
                         .disabled(model.isBackingUp || model.startingBackup || model.recoveryRunning)
                     Button("Restore Files…") { model.requestedSection = .restore }
                     if model.attention != nil { Button("Review issue") { model.requestedSection = model.attentionSection } }
                 }
-                if model.isBackingUp { RunningProgress(showFileSizes: true) }
+                if model.isBackingUp {
+                    RunningProgress(showFileSizes: true, showPhaseTitle: model.attention != nil)
+                }
             }
             .padding(8)
         }
@@ -69,9 +72,10 @@ struct OverviewView: View {
 
     private var statusDetail: String {
         if let attention = model.attention { return attention }
+        if let phase = model.currentPhase { return phase.phase.label }
         let watchdog = TimeInterval(Paths.config.watchdogHours) * 3600
         return switch model.health {
-        case .running: "Checking files and saving changes to \(Paths.config.place)."
+        case .running: "Backup in progress for \(Paths.config.place)."
         case .healthy: "Selected folders are backed up to \(Paths.config.place)."
         case .warning: model.lastBackupRun?.onlyVanishedFiles == true
             ? "The last backup was saved, but some files vanished while being read (deleted or moved mid-backup)."
@@ -96,9 +100,14 @@ struct OverviewView: View {
                             Image(systemName: "arrow.triangle.2.circlepath").foregroundStyle(.blue)
                                 .symbolEffect(.rotate, isActive: true)
                             VStack(alignment: .leading, spacing: 2) {
-                                Text("Backup · In progress").font(.callout.weight(.medium))
-                                Text((model.runStartedAt ?? model.lastStart).map { "Started \(Format.clock($0)), \(Format.relative($0).lowercased())" } ?? "Started recently")
-                                    .font(.caption).foregroundStyle(.secondary)
+                                if let marker = model.currentPhase {
+                                    Text(marker.phase.label).font(.callout.weight(.medium))
+                                    PhaseTiming(marker: marker, capture: model.lastSavedBackup?.date ?? model.lastSuccess)
+                                } else {
+                                    Text("Backup · In progress").font(.callout.weight(.medium))
+                                    Text((model.runStartedAt ?? model.lastStart).map { "Started \(Format.clock($0))" } ?? "Started recently")
+                                        .font(.caption).foregroundStyle(.secondary)
+                                }
                             }
                             Spacer()
                         }
@@ -177,12 +186,12 @@ private struct IconLegend: View {
         let late = BackupModel.lateAfter(interval: Paths.jobInterval)
         let failing = BackupModel.failingAfter(interval: Paths.jobInterval, watchdog: TimeInterval(Paths.config.watchdogHours) * 3600)
         return [
-        (.healthy, "No dot", "Healthy: the last backup succeeded within \(BackupModel.span(late))."),
+        (.healthy, "Plain cloud", "Healthy: the last backup succeeded within \(BackupModel.span(late))."),
         (.running, "Blue dot", "A backup is running right now."),
         (.warning, "Orange triangle", "A backup was incomplete, a job is unavailable or a repository check needs attention."),
         (.late, "Yellow clock", "Late: the last successful backup was \(BackupModel.span(late)) to \(BackupModel.span(failing)) ago."),
-        (.failing, "Red dot", "A backup, integrity check or restore test failed, or no backup succeeded in over \(BackupModel.span(failing))."),
-        (.unknown, "Gray dot", "No backups recorded yet."),
+        (.failing, "Red cross", "A backup, integrity check or restore test failed, or no backup succeeded in over \(BackupModel.span(failing))."),
+        (.unknown, "Gray ring", "No backups recorded yet."),
         ]
     }
 
