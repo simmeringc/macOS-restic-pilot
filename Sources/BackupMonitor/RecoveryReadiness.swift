@@ -2,73 +2,118 @@ import SwiftUI
 
 struct CoverageCheck: View {
     @Environment(BackupModel.self) private var model
+    let compact: Bool
     let snapshot: Snapshot?
     let evidence: CoverageEvidence
+    struct Request: Identifiable {
+        let id = UUID()
+        let url: URL
+    }
+
+    @Binding var request: Request?
     let checked: (String, Bool) -> Void
-    @State private var note = ""
+    @State private var isTargeted = false
+    @State private var status: CoverageEvidence.Assessment?
     @State private var found: SnapshotNode?
-    @State private var request = UUID()
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack {
-                Button("Check in Snapshot…") {
+                Image(systemName: "folder.badge.questionmark")
+                    .font(.title2).foregroundStyle(isTargeted ? Color.accentColor : .secondary)
+                if !compact {
+                    Text("Check a file or folder in the latest snapshot — drop here or choose").lineLimit(3)
+                } else {
+                    Text("Drop here").font(.caption)
+                }
+                Spacer(minLength: 0)
+                Button("Choose File…") {
                     let panel = NSOpenPanel()
                     panel.canChooseDirectories = true
-                    if panel.runModal() == .OK, let url = panel.url { check(url) }
-                }
-                Text("Or drop a file or folder here").foregroundStyle(.secondary)
-                Spacer()
+                    if panel.runModal() == .OK, let url = panel.url { start(url) }
+                }.controlSize(.small).fixedSize()
             }
-            if !note.isEmpty { Text(note).textSelection(.enabled) }
-            if let found, let snapshot {
-                HStack {
-                    Button("Reveal in Latest Snapshot") {
-                        model.usePrimary()
-                        model.revealPath = found.path
-                        model.requestedSection = .restore
-                    }
-                    Button("Restore…") {
-                        model.usePrimary()
-                        model.restoreJob = RestoreJob(snapshot: snapshot, directory: (found.path as NSString).deletingLastPathComponent, items: [found])
-                        model.requestedSection = .restore
+            if let request {
+                Divider()
+                let layout = compact ? AnyLayout(VStackLayout(alignment: .leading, spacing: 3)) : AnyLayout(HStackLayout())
+                layout {
+                    Text(request.url.lastPathComponent).lineLimit(1).truncationMode(.middle)
+                        .help(request.url.path).textSelection(.enabled)
+                    if !compact { Spacer(minLength: 0) }
+                    if let status {
+                        CoverageBadge(state: status.coverage, detail: status.detail)
+                    } else {
+                        ProgressView().controlSize(.small)
+                        Text("Checking…")
                     }
                 }
+                if let detail = status?.detail {
+                    Text(detail).font(.caption).foregroundStyle(.secondary).lineLimit(2)
+                        .help(detail).textSelection(.enabled)
+                }
+                if let found, let snapshot {
+                    layout {
+                        Button("Reveal in Latest Snapshot") {
+                            model.usePrimary()
+                            model.revealPath = found.path
+                            model.requestedSection = .restore
+                        }
+                        Button("Restore…") {
+                            model.usePrimary()
+                            model.restoreJob = RestoreJob(snapshot: snapshot, directory: (found.path as NSString).deletingLastPathComponent, items: [found])
+                            model.requestedSection = .restore
+                        }
+                        .disabled(model.restoreJob != nil)
+                    }.controlSize(.small)
+                }
             }
-        }.padding(6).contentShape(Rectangle())
-        .onDisappear { request = UUID() }
+        }
+        .padding(9)
+        .background(isTargeted ? Color.accentColor.opacity(0.1) : Color(nsColor: .controlBackgroundColor),
+                    in: .rect(cornerRadius: 9))
+        .overlay {
+            RoundedRectangle(cornerRadius: 9)
+                .strokeBorder(isTargeted ? Color.accentColor : Color.secondary.opacity(0.5),
+                              style: StrokeStyle(lineWidth: 1, dash: [5, 3]))
+                .allowsHitTesting(false)
+        }
+        .contentShape(Rectangle())
         .dropDestination(for: URL.self) { urls, _ in
             guard let url = urls.first, url.isFileURL else { return false }
-            check(url)
+            start(url)
             return true
+        } isTargeted: { isTargeted = $0 }
+        .task(id: request?.id) {
+            if let request { await check(request) }
         }
     }
 
-    private func check(_ url: URL) {
-        let path = ExcludeRules.highlightKey(url.standardizedFileURL.path(percentEncoded: false))
-        let id = UUID()
-        request = id
+    private func start(_ url: URL) {
+        request = Request(url: url)
+    }
+
+    private func check(_ input: Request) async {
+        status = nil
         found = nil
-        let name = url.lastPathComponent
         guard let snapshot else {
-            note = "\(name) · Excluded or unverified. No confirmed snapshot for this Mac."
+            status = .init(.unverified, "No confirmed snapshot for this Mac.")
             return
         }
-        note = "Checking " + name + "…"
-        Task {
-            do {
-                let listing = try await Restic.list(snapshot, directory: (path as NSString).deletingLastPathComponent)
-                guard request == id, model.repoError == nil, model.localSnapshot?.id == snapshot.id else { return }
-                found = listing.children.first { ExcludeRules.highlightKey($0.path) == path }
-                let present = found != nil
-                let status = evidence.check(url, confirmed: present)
-                let presence = present ? "Present in" : "No match in"
-                let detail = status.detail.map { " · " + $0 } ?? ""
-                note = "\(name) · \(status.coverage.tag ?? "Excluded or unverified")\(detail) · \(presence) snapshot \(snapshot.shortID)."
-                checked(path, present)
-            } catch {
-                if request == id { note = "\(name) · Excluded or unverified. " + error.localizedDescription }
-            }
+        let path = ExcludeRules.highlightKey(input.url.standardizedFileURL.path(percentEncoded: false))
+        do {
+            let listing = try await Restic.list(snapshot, directory: (path as NSString).deletingLastPathComponent)
+            guard !Task.isCancelled, request?.id == input.id, model.repoError == nil,
+                  model.localSnapshot?.id == snapshot.id else { return }
+            found = listing.children.first { ExcludeRules.highlightKey($0.path) == path }
+            let assessment = evidence.check(input.url, confirmed: found != nil)
+            let presence = found == nil ? "No match in" : "Present in"
+            let scope = found?.isDirectory == true ? " Only the folder itself was checked." : ""
+            let detail = assessment.detail.map { " · " + $0 } ?? ""
+            status = .init(assessment.coverage, "\(presence) snapshot \(snapshot.shortID).\(scope)\(detail)")
+            checked(path, found != nil)
+        } catch {
+            guard !Task.isCancelled, request?.id == input.id else { return }
+            status = .init(.unverified, error.localizedDescription)
         }
     }
 }
