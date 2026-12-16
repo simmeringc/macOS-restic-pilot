@@ -104,9 +104,15 @@ struct StorageSummary: View {
             HStack {
                 VStack(alignment: .leading) {
                     Text("Repository storage").font(.headline)
-                    Text(Format.bytes(model.stats?.totalSize)).monospacedDigit()
+                    HStack {
+                        Text(Format.bytes(model.stats?.totalSize)).monospacedDigit()
+                        if showDetails, let measured = model.statsMeasuredAt {
+                            Text("Measured \(Format.clock(measured))").font(.caption).foregroundStyle(.secondary)
+                        }
+                    }
                     if let first = samples.first, let start = first.repositoryBytes, let current = model.stats?.totalSize,
-                       let estimate = Self.forecast(start: start, current: current, seconds: Date.now.timeIntervalSince(first.date)) {
+                       let measured = model.statsMeasuredAt,
+                       let estimate = Self.forecast(start: start, current: current, seconds: measured.timeIntervalSince(first.date)) {
                         Text("Projected in 30 days · " + Format.bytes(estimate) + (Paths.config.isBackblaze ? " · " + (Double(estimate) / 1e12 * B2Caps.storagePerTBMonth).formatted(.currency(code: "USD")) + "/month" : ""))
                             .font(.caption).foregroundStyle(.secondary)
                     } else { Text("Forecast available after a week of size history").font(.caption).foregroundStyle(.secondary) }

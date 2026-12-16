@@ -41,13 +41,70 @@ struct Snapshot: Identifiable, Hashable, Decodable {
     enum CodingKeys: String, CodingKey { case id, shortID = "shortId", time, hostname, paths, tags, summary }
 }
 
-/// `restic stats --mode raw-data --json`: what is actually stored in B2.
-struct RepoStats: Decodable {
+/// Raw repository sizes from restic stats. Empty repositories omit zero fields.
+struct RepoStats: Codable, Equatable, Sendable {
     let totalSize: Int64
     let totalUncompressedSize: Int64
     let compressionSpaceSaving: Double
     let totalBlobCount: Int
     let snapshotsCount: Int
+}
+
+extension RepoStats {
+    init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        totalSize = try values.decodeIfPresent(Int64.self, forKey: .totalSize) ?? 0
+        totalUncompressedSize = try values.decodeIfPresent(Int64.self, forKey: .totalUncompressedSize) ?? 0
+        compressionSpaceSaving = try values.decodeIfPresent(Double.self, forKey: .compressionSpaceSaving) ?? 0
+        totalBlobCount = try values.decodeIfPresent(Int.self, forKey: .totalBlobCount) ?? 0
+        snapshotsCount = try values.decodeIfPresent(Int.self, forKey: .snapshotsCount) ?? 0
+        guard totalSize >= 0, totalUncompressedSize >= 0, totalBlobCount >= 0, snapshotsCount >= 0 else {
+            throw DecodingError.dataCorrupted(.init(codingPath: decoder.codingPath, debugDescription: "Negative size or count"))
+        }
+    }
+}
+
+/// The daily job and manual measurements share a flat, camelCase JSON object.
+struct CachedRepoStats: Codable, Equatable, Sendable {
+    let measuredAt: Date
+    let source: String
+    let repoStats: RepoStats
+
+    static func load(from url: URL) -> CachedRepoStats? {
+        guard let data = try? Data(contentsOf: url) else { return nil }
+        return try? JSONDecoder().decode(Self.self, from: data)
+    }
+
+    func save(to url: URL) throws {
+        let data = try JSONEncoder().encode(self)
+        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try data.write(to: url, options: .atomic)
+    }
+}
+
+extension CachedRepoStats {
+    private enum Metadata: CodingKey { case measuredAt, source }
+
+    init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: Metadata.self)
+        let timestamp = try values.decode(String.self, forKey: .measuredAt)
+        guard let date = Restic.parseDate(timestamp) else {
+            throw DecodingError.dataCorruptedError(forKey: .measuredAt, in: values, debugDescription: "Invalid measurement date")
+        }
+        measuredAt = date
+        source = try values.decodeIfPresent(String.self, forKey: .source) ?? "scheduled"
+        guard source == "scheduled" || source == "manual" else {
+            throw DecodingError.dataCorruptedError(forKey: .source, in: values, debugDescription: "Unknown measurement source")
+        }
+        repoStats = try RepoStats(from: decoder)
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var values = encoder.container(keyedBy: Metadata.self)
+        try values.encode(measuredAt.ISO8601Format(), forKey: .measuredAt)
+        try values.encode(source, forKey: .source)
+        try repoStats.encode(to: encoder)
+    }
 }
 
 /// One line of `restic diff --json`.
@@ -104,8 +161,10 @@ enum Restic {
         return ISO8601DateFormatter().date(from: text)
     }
 
-    static func run(_ arguments: [String], source: LocalArchive? = nil) async throws -> Data {
-        let result = await Shell.run(source?.binary ?? Paths.resticWrapper.path(percentEncoded: false), (source?.options ?? []) + arguments + ["--json", "--no-lock"])
+    static func run(_ arguments: [String], source: LocalArchive? = nil, expectedScope: String? = nil) async throws -> Data {
+        let result = await Shell.run(source?.binary ?? Paths.resticWrapper.path(percentEncoded: false),
+                                     (source?.options ?? []) + arguments + ["--json", "--no-lock"],
+                                     environment: expectedScope.map { ["BM_EXPECTED_SCOPE": $0] } ?? [:])
         guard result.status == 0 else {
             let message = (result.errorOutput + result.output).split(separator: "\n").last.map(String.init) ?? "restic exited \(result.status)"
             throw Failure.command(message)
@@ -113,15 +172,31 @@ enum Restic {
         return Data(result.output.utf8)
     }
 
-    static func snapshots(source: LocalArchive? = nil) async throws -> [Snapshot] {
-        let data = try await run(["snapshots"], source: source)
+    static func snapshots(source: LocalArchive? = nil, expectedScope: String? = nil) async throws -> [Snapshot] {
+        let data = try await run(["snapshots"], source: source, expectedScope: expectedScope)
         var snapshots = try decoder.decode([Snapshot].self, from: data).sorted { $0.time > $1.time }
         for index in snapshots.indices { snapshots[index].source = source }
         return snapshots
     }
 
-    static func stats() async throws -> RepoStats {
-        try decoder.decode(RepoStats.self, from: try await run(["stats", "--mode", "raw-data"]))
+    static func stats(expectedScope: String = Paths.config.scope) async throws -> RepoStats {
+        // Shell.stream terminates the child on cancellation. env passes the scope to
+        // the wrapper and execs it, keeping the cancellable process ID throughout.
+        let output = StatsOutput()
+        let result = await Shell.stream("/usr/bin/env", [
+            "BM_EXPECTED_SCOPE=\(expectedScope)", Paths.resticWrapper.path(percentEncoded: false),
+            "stats", "--mode", "raw-data", "--json", "--no-lock"
+        ]) { line in await output.append(line) }
+        try Task.checkCancellation()
+        guard result.status == 0 else {
+            throw Failure.command(lastLine(result.errorOutput) ?? "restic exited \(result.status)")
+        }
+        return try decoder.decode(RepoStats.self, from: await output.data)
+    }
+
+    private actor StatsOutput {
+        var data = Data()
+        func append(_ line: String) { data.append(contentsOf: line.utf8) }
     }
 
     /// Changes between two snapshots, capped so a huge first backup cannot flood the UI.

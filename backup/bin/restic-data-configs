@@ -14,8 +14,57 @@
 # An unset or empty HOME would mirror / (or nothing) over the copy.
 [[ -n "$HOME" && "$HOME" != / && -d "$HOME" ]] || { print -u2 "restic-data-configs: HOME is not set"; exit 1; }
 source "${0:A:h}/restic-data-config" || exit 1
-DEST="${1:-$MIRROR_DIR}"
+DEST="${1-$MIRROR_DIR}"
 [[ -n "$DEST" ]] || { print -u2 "restic-data-configs: MIRROR_DIR is not set"; exit 1; }
+
+refuse() { print -u2 -r -- "restic-data-configs: $1; mirror not updated"; exit 1; }
+
+# Resolve symlinks before processing '..' (:P). Only append plain, missing components
+# to a known directory. Never treat a dangling symlink as a directory to create.
+home_root=${HOME:P}
+[[ -n "$home_root" && "$home_root" != / ]] || refuse "unsafe HOME"
+[[ "$DEST" == /* ]] || DEST="$PWD/$DEST"
+suffix=
+while [[ ! -e "$DEST" ]]; do
+  [[ ! -L "$DEST" && -n "${DEST:t}" && "${DEST:t}" != .. ]] || refuse "unsafe destination path"
+  [[ "${DEST:t}" == . ]] || suffix="/${DEST:t}$suffix"
+  DEST=${DEST:h}
+done
+[[ -d "$DEST" ]] || refuse "destination is not a directory"
+DEST="${${DEST:P}%/}$suffix"
+[[ -n "$DEST" && "$DEST" != / && "$home_root" != "$DEST" && "$home_root" != "$DEST/"* ]] \
+  || refuse "destination cannot be root, HOME or a parent of HOME"
+marker="$DEST/.restic-pilot-mirror"
+brewfile="$DEST/Brewfile"
+
+validate_destination() {
+  local entry mirror_home="$DEST/home"
+  local -a entries
+  [[ "${DEST:P}" == "$DEST" && ! -L "$DEST" ]] || refuse "destination path changed"
+  [[ -e "$DEST" ]] || return 0
+  [[ -d "$DEST" && -r "$DEST" && -x "$DEST" ]] || refuse "cannot inspect destination"
+  [[ ! -L "$mirror_home" && ( ! -e "$mirror_home" || ( -d "$mirror_home" && "${mirror_home:P}" == "$mirror_home" ) ) ]] \
+    || refuse "unsafe destination home directory"
+  [[ ! -L "$brewfile" && ( ! -e "$brewfile" || -f "$brewfile" ) ]] || refuse "unsafe Brewfile"
+  if [[ -e "$marker" || -L "$marker" ]]; then
+    [[ ! -L "$marker" && -f "$marker" && -O "$marker" && $(stat -f %l "$marker") == 1 ]] \
+      || refuse "invalid mirror marker"
+    return 0
+  fi
+
+  # Adopt an empty directory or the exact pre-marker layout, including hidden entries.
+  entries=("$DEST"/*(DN))
+  (( ${#entries} )) || return 0
+  [[ -d "$mirror_home" ]] || refuse "unrecognized non-empty destination"
+  for entry in "${entries[@]}"; do
+    case ${entry:t} in
+      home|Brewfile|.DS_Store) ;;
+      *) refuse "unrecognized non-empty destination" ;;
+    esac
+  done
+}
+validate_destination
+
 [[ -r "$MIRROR_RULES" ]] || { print -u2 -r -- "restic-data-configs: no rules at ${MIRROR_RULES/#$HOME/~}"; exit 1; }
 
 # One rsync rule per line: "+ pattern" includes, "- pattern" excludes; # starts a comment.
@@ -30,20 +79,22 @@ while IFS= read -r rule || [[ -n "$rule" ]]; do
   esac
 done < "$MIRROR_RULES"
 (( ${#RULES} > 0 )) || { print -u2 -r -- "restic-data-configs: ${MIRROR_RULES/#$HOME/~} has no rules"; exit 1; }
-mkdir -p "$DEST/home" || exit $?
 
 # rsync cannot rename, so copy into a private staging folder outside the mirror and outside every
 # backed-up folder, drop the dots there, then mirror the result into place.
 STAGE=$(/usr/bin/mktemp -d "${TMPDIR:-/tmp}/restic-data-configs.XXXXXX") || exit $?
-trap '[[ -n "$STAGE" && -d "$STAGE" ]] && /bin/rm -rf -- "$STAGE"' EXIT
+brew_tmp=
+cleanup() {
+  [[ -n "$brew_tmp" ]] && /bin/rm -f -- "$brew_tmp"
+  [[ -n "$STAGE" && -d "$STAGE" ]] && /bin/rm -rf -- "$STAGE"
+}
+trap cleanup EXIT
 # zsh skips the EXIT trap when killed by a signal (launchd sends TERM at logout); exit instead.
 trap 'exit 143' TERM; trap 'exit 130' INT; trap 'exit 129' HUP
 
-# --link-dest hard-links unchanged files from home instead of copying them (same volume), so
-# staging costs almost nothing; the second pass still writes real copies into the mirror.
-# Sockets are never copied; anything no rule includes is left out.
-/usr/bin/rsync -a --delete --delete-excluded --prune-empty-dirs --link-dest="$HOME" \
-  --exclude='*.sock' "${RULES[@]}" --exclude='.DS_Store' --exclude='*' \
+# Stage independent copies. Even a temporary hard link changes the original's ctime.
+/usr/bin/rsync -a --delete --delete-excluded --prune-empty-dirs \
+  --exclude='*.sock' --exclude='.DS_Store' "${RULES[@]}" --exclude='*' \
   "$HOME/" "$STAGE/"
 rc=$?
 # 24: a file vanished while being copied (a log rotating); everything else was staged.
@@ -66,18 +117,101 @@ for item in "$STAGE"/.*(N); do
   /bin/mv -- "$item" "$STAGE/$plain" || exit $?
 done
 
+# macOS openrsync -a reapplies metadata even to files it skips, bumping ctime.
+# Exclude matching leaves from both transfer and deletion. Use rsync's quick check
+# plus the attributes preserved by -a, without spawning a stat process per file.
+unchanged_files() {
+  local item relative copy pattern
+  local -A src dst
+  for item in "$STAGE"/**/*(DN^/); do
+    relative=${item#"$STAGE/"}
+    copy="$DEST/home/$relative"
+    [[ ( -f "$copy" || -L "$copy" ) && "${copy:h:P}" == "${copy:h}" ]] || continue
+    zstat -LH src "$item" && zstat -LH dst "$copy" || continue
+    [[ $src[mode] == $dst[mode] && $src[uid] == $dst[uid] && $src[gid] == $dst[gid] &&
+       $src[size] == $dst[size] && $src[mtime] == $dst[mtime] && "$src[link]" == "$dst[link]" ]] || continue
+
+    # Anchor each literal path. rsync interprets backslashes only in wildcard patterns.
+    pattern="/$relative"
+    if [[ $pattern == *[\*\?\[]* ]]; then
+      pattern=${pattern//\\/\\\\}
+      pattern=${pattern//\[/[[]}
+      pattern=${pattern//\*/[*]}
+      pattern=${pattern//\?/[?]}
+    fi
+    print -rN -- "$pattern"
+  done
+}
+zmodload -F zsh/stat b:zstat || exit 1
+
+# Staging can take time. Recheck before creating anything or allowing deletion.
+validate_destination
+mkdir -p "$DEST/home" || exit $?
+if [[ ! -e "$marker" ]]; then
+  (umask 077; setopt noclobber; : > "$marker") || exit $?
+elif [[ $(stat -f %Lp "$marker") != 600 ]]; then
+  chmod 600 "$marker" || exit $?
+fi
+
 # Exact mirror into place. Never pass --delete-excluded here: macOS rsync (openrsync) then
 # deletes protected folders too. Each MIRROR_KEEP name is both protected and excluded so neither
 # rule alone keeps it safe.
 KEEP=()
 for name in ${=MIRROR_KEEP}; do KEEP+=("--filter=P /$name/" "--exclude=/$name/"); done
-/usr/bin/rsync -a --delete "${KEEP[@]}" "$STAGE/" "$DEST/home/" || exit $?
+setopt pipe_fail
+unchanged_files | /usr/bin/rsync -a --delete "${KEEP[@]}" --from0 --exclude-from=- "$STAGE/" "$DEST/home/" || exit $?
+
+brewfile_current() {
+  local mtime saved checked since dir times modified
+  [[ -f "$brewfile" ]] || return 1
+  mtime=$(stat -f %m "$brewfile") || return 1
+  since=$mtime
+  # An identical export leaves an old file in place. A changed mtime invalidates its stamp.
+  if [[ -n "$LOGDIR" && -f "$stamp" && ! -L "$stamp" ]] && read -r saved checked < "$stamp" &&
+     [[ "$saved" == "$mtime" && "$checked" == <-> ]] && (( checked <= now )); then
+    since=$checked
+  fi
+  (( now >= since && now - since < 86400 )) || return 1
+
+  # Installs/removals change the root. Upgrades may change only the package directory.
+  for dir in "$brew_prefix/Cellar" "$brew_prefix/Caskroom"; do
+    [[ -d "$dir" ]] || continue
+    times=$(stat -f %m "$dir" "$dir"/*(DN)) || return 1
+    for modified in ${(f)times}; do
+      (( modified <= since )) || return 1
+    done
+  done
+  return 0
+}
 
 if [[ "$BREWFILE" == yes ]]; then
   brew=${BREW_BIN:-/opt/homebrew/bin/brew}
-  [[ -x "$brew" ]] || brew=/usr/local/bin/brew
+  [[ -n "$BREW_BIN" || -x "$brew" ]] || brew=/usr/local/bin/brew
   if [[ -x "$brew" ]]; then
-    "$brew" bundle dump --file="$DEST/Brewfile" --force --quiet >/dev/null || exit $?
+    brew_prefix=${BREW_PREFIX:-${brew:a:h:h}}
+    [[ -n "$BREW_PREFIX" || -d "$brew_prefix/Cellar" || -d "$brew_prefix/Caskroom" ]] || brew_prefix=${brew:A:h:h}
+    stamp="$LOGDIR/last-brewfile-check"
+    now=$(date +%s) || exit $?
+    brewfile_current && exit 0
+
+    # Stay on the same volume for atomic replacement, even with an external mirror.
+    brew_tmp=$(/usr/bin/mktemp "$DEST/.Brewfile.XXXXXX") || exit $?
+    HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_ENV_HINTS=1 \
+      "$brew" bundle dump --file="$brew_tmp" --force --quiet >/dev/null || exit $?
+    if [[ -f "$brewfile" ]] && cmp -s "$brew_tmp" "$brewfile"; then
+      /bin/rm -f -- "$brew_tmp" || exit $?
+    else
+      /bin/mv -f -- "$brew_tmp" "$brewfile" || exit $?
+    fi
+    brew_tmp=
+    if [[ -n "$LOGDIR" ]]; then
+      mkdir -p "$LOGDIR" || exit $?
+      mtime=$(stat -f %m "$brewfile") || exit $?
+      brew_tmp=$(/usr/bin/mktemp "$LOGDIR/.last-brewfile-check.XXXXXX") || exit $?
+      print -r -- "$mtime $now" > "$brew_tmp" || exit $?
+      /bin/mv -f -- "$brew_tmp" "$stamp" || exit $?
+      brew_tmp=
+    fi
   fi
 fi
 exit 0

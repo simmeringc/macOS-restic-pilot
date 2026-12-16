@@ -1,19 +1,37 @@
 import Foundation
 
 /// Every file and job the app reads. They are written by the restic-data scripts, which the
-/// installer puts in ~/.local/bin, and configured in ~/.config/backup-monitor. The app only
-/// appends restore results to status.log.
+/// installer puts in ~/.local/bin, and configured in ~/.config/backup-monitor. The app
+/// appends restore results to status.log and saves manual storage measurements.
 enum Paths {
     static let home = FileManager.default.homeDirectoryForCurrentUser
-    static var logDir: URL { home.appending(path: "Library/Logs/restic-data").appending(path: config.scope) }
-    static var statusLog: URL { logDir.appending(path: "status.log") }
-    static var lastSuccess: URL { logDir.appending(path: "last-success") }
-    static var lastStart: URL { logDir.appending(path: "last-start") }
-    /// When the backup script last exited; launchd starts the next run one interval after that.
-    static var lastFinish: URL { logDir.appending(path: "last-finish") }
-    static var lastCheck: URL { logDir.appending(path: "last-check") }
-    static var lastPrune: URL { logDir.appending(path: "last-prune") }
-    static var currentRun: URL { logDir.appending(path: "current-run.jsonl") }
+    /// Capture a single destination for every file read or written by a refresh.
+    struct Scoped {
+        let home: URL
+        let scope: String
+        var logDir: URL { home.appending(path: "Library/Logs/restic-data").appending(path: scope) }
+        var statusLog: URL { logDir.appending(path: "status.log") }
+        var statsCache: URL { logDir.appending(path: "stats-cache.json") }
+        var lastSuccess: URL { logDir.appending(path: "last-success") }
+        var lastStart: URL { logDir.appending(path: "last-start") }
+        /// launchd starts the next run one interval after the backup script exits.
+        var lastFinish: URL { logDir.appending(path: "last-finish") }
+        var lastCheck: URL { logDir.appending(path: "last-check") }
+        var lastPrune: URL { logDir.appending(path: "last-prune") }
+        var currentRun: URL { logDir.appending(path: "current-run.jsonl") }
+        var pendingSchedule: URL { home.appending(path: "Library/Application Support/Backup Monitor/reload-pending-\(Paths.backupJob)") }
+    }
+
+    private static var scoped: Scoped { Scoped(home: home, scope: config.scope) }
+    static var logDir: URL { scoped.logDir }
+    static var statusLog: URL { scoped.statusLog }
+    static var statsCache: URL { scoped.statsCache }
+    static var lastSuccess: URL { scoped.lastSuccess }
+    static var lastStart: URL { scoped.lastStart }
+    static var lastFinish: URL { scoped.lastFinish }
+    static var lastCheck: URL { scoped.lastCheck }
+    static var lastPrune: URL { scoped.lastPrune }
+    static var currentRun: URL { scoped.currentRun }
     static let runningLock = home.appending(path: "Library/Logs/restic-data/.running")
 
     static let binDir = home.appending(path: ".local/bin")
@@ -31,7 +49,7 @@ enum Paths {
 
     static let backupJob = "com.simmeringc.restic-data-backup"
     static let watchdogJob = "com.simmeringc.restic-data-watchdog"
-    static let pendingSchedule = home.appending(path: "Library/Application Support/Backup Monitor/reload-pending-\(backupJob)")
+    static var pendingSchedule: URL { scoped.pendingSchedule }
     /// Time between backups (BACKUP_INTERVAL_MINUTES, an hour by default).
     static var jobInterval: TimeInterval { TimeInterval(config.backupIntervalMinutes * 60) }
 
