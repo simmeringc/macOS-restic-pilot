@@ -1,6 +1,8 @@
 # UI/UX polish & design-pattern convergence plan (`U1`)
 
-Linked tracker: [README.md](README.md) · UI/UX rules: [interface.md](../design/interface.md) · Architecture: [architecture.md](../engineering/architecture.md)
+> **Archived (Completed 2026-12-16):** All slices `U1A` (`9988f62`), `U1B` (`4fa94c5`), and `U1C` (`4417119`) passed fresh independent reviews (`PASS`), merged to `main` (`2da1291`), and passed `442` automated checks + release build. See [docs/plans/README.md](../README.md), [README.md](../../../README.md), and [interface.md](../../design/interface.md) for current living docs.
+
+Linked tracker: [README.md](../README.md) · UI/UX rules: [interface.md](../../design/interface.md) · Architecture: [architecture.md](../../engineering/architecture.md)
 
 This plan resolves four live UI/UX regressions and design inconsistencies identified during hands-on review of the `b3d2969` build: duplicate/unlabeled toolbar icons and scroll/hover jitter, muted menu bar pop-down controls and translucent cloud arrow cutout, cluttered Coverage hierarchy, and fragmented pop-out vs. sidebar Settings navigation.
 
