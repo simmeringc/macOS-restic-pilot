@@ -177,7 +177,7 @@ struct SetupSection: View {
                                 Button("Repair Tools") { Task { await install(toolsOnly: true) } }
                             }
                         } else {
-                            Button("Edit Settings…") { editing = true }.disabled(!Paths.config.found)
+                            Button("Edit Backup Settings…") { editing = true }.disabled(!Paths.config.found)
                             Button(actionTitle(report.summary)) { Task { await install() } }
                         }
                         Button("Run Setup Again…") { model.setupActive = true }
@@ -212,7 +212,7 @@ struct SetupSection: View {
         } footer: {
             Text(report?.unscheduled == true
                  ? "After recovery, choose Enable Scheduled Backups and connect to the existing repository. Review the folders and retention periods before starting backups and automatic cleanup."
-                 : "Edit Settings changes folders, timing and retention. Run Setup Again tests storage and credentials without rotating the repository password. Install, Update and Repair install scripts and load scheduled jobs. To remove them, run install.sh uninstall from the app’s Resources/backup folder.")
+                 : "Use Edit Backup Settings to change folders, exclusions, timing, retention and compaction. Run Setup Again tests storage and credentials without rotating the repository password. Install, Update and Repair install scripts and load scheduled jobs. To remove them, run install.sh uninstall from the app’s Resources/backup folder.")
                 .font(.caption).foregroundStyle(.secondary)
                 .multilineTextAlignment(.leading)
                 .frame(maxWidth: .infinity, alignment: .leading)

@@ -22,7 +22,14 @@ struct BackupMonitorApp: App {
         }
         .defaultSize(width: 980, height: 660)
         .defaultLaunchBehavior(.suppressed)
-
-        Settings { MonitorSettings() }
+        .commands {
+            CommandGroup(replacing: .appSettings) {
+                Button("Settings…") {
+                    model.requestedSection = .settings
+                    NotificationCenter.default.post(name: .openMainWindow, object: nil)
+                }
+                .keyboardShortcut(",", modifiers: .command)
+            }
+        }
     }
 }

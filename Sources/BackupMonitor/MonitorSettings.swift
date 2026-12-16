@@ -20,6 +20,8 @@ struct CheckInDestination: Equatable {
 }
 
 struct MonitorSettings: View {
+    @Environment(BackupModel.self) private var model
+    @State private var editing = false
     @State private var openAtLogin = SMAppService.mainApp.status == .enabled
     @State private var loginError: String?
     private var destination: CheckInDestination {
@@ -41,6 +43,19 @@ struct MonitorSettings: View {
                         openAtLogin = SMAppService.mainApp.status == .enabled
                     }))
                 if let loginError { Text(loginError).font(.caption).foregroundStyle(.red) }
+            }
+            Section {
+                HStack {
+                    Button("Edit Backup Settings…") { editing = true }
+                        .disabled(!Paths.config.found || model.settingsBusy)
+                    Spacer()
+                    Button("View Schedule") { model.requestedSection = .schedule }
+                }
+                if model.settingsBusy { Text(Setup.busyMessage).foregroundStyle(.secondary) }
+            } header: {
+                Text("Backup configuration")
+            } footer: {
+                Text("Choose folders and exclusions, set the backup interval, and adjust retention and compaction.")
             }
             Section("Alerts") {
                 Toggle("Deliver notifications without sound", isOn: $quiet)
@@ -70,7 +85,10 @@ struct MonitorSettings: View {
                 if let error { Text(error).foregroundStyle(.red) }
                 Text("Failed check-ins appear in Activity under **Unresolved** and **Problems**.").foregroundStyle(.secondary)
             }
-        }.formStyle(.grouped).frame(width: 490, height: 570)
+        }
+        .formStyle(.grouped)
+        .navigationTitle("Settings")
+        .sheet(isPresented: $editing) { SettingsEditor().environment(model) }
         .onAppear { refresh() }
         .task {
             // ConfigStore isn't observable. Settings can stay open across a destination switch.

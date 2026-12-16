@@ -9,19 +9,34 @@ struct LocalArchive: Hashable, Sendable {
     var options: [String] { ["--repo", folder.path, "--password-file", passwordFile.path] }
 }
 
+extension EnvironmentValues {
+    // HostPicker includes this menu unless its parent places the menu separately.
+    @Entry var showsArchivePicker = true
+}
+
 struct ArchivePicker: View {
+    @Environment(\.showsArchivePicker) private var showsArchivePicker
     @Environment(BackupModel.self) private var model
     @State private var error: String?
     @State private var opening = false
 
     var body: some View {
+        if showsArchivePicker { menu }
+    }
+
+    private var menu: some View {
         Menu {
             Button("Scheduled repository") { model.usePrimary() }
             Button("Open Local Repository…") { open() }
         } label: {
             Label(opening ? "Opening…" : model.archive?.folder.lastPathComponent ?? "Repository",
-                  systemImage: model.archive == nil ? "externaldrive" : "externaldrive.fill")
-        }.disabled(opening || model.restoreJob != nil)
+                  systemImage: "externaldrive")
+                .labelStyle(.titleAndIcon)
+                .lineLimit(1).truncationMode(.middle)
+        }
+        .menuStyle(.borderlessButton)
+        .frame(minWidth: 0, maxWidth: 128)
+        .disabled(opening || model.restoreJob != nil)
         .help(model.archive?.folder.path ?? "Browse a different repository")
         .alert("Cannot open repository", isPresented: Binding(get: { error != nil }, set: { _ in error = nil })) {
             Button("OK") { error = nil }

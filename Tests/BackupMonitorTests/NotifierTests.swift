@@ -10,6 +10,13 @@ import UserNotifications
         return try #require(NotificationPayload.parse(url))
     }
 
+    @Test func settingsRoutesToTheInlineSection() throws {
+        #expect(SidebarItem.allCases.contains(.settings))
+        #expect(SidebarItem.settings.slug == "settings")
+        #expect(try payload("section=settings&kind=config").section == .settings)
+        #expect(NotificationPayload.route(userInfo: ["section": "SETTINGS"]) == .settings)
+    }
+
     @Test func explicitSectionWinsAndRoundTrips() throws {
         for section in SidebarItem.allCases {
             let alert = try payload("subtitle=Check%20%26%20repair&message=a%3Fb%23c%2B&section=\(section.rawValue)&kind=config")

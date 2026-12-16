@@ -329,7 +329,6 @@ private struct ActivityDetail: View {
     let run: RunRecord
     let logDir: URL
     @Environment(BackupModel.self) private var model
-    @Environment(\.openSettings) private var openSettings
     @State private var section: ActivityLogInspector.Section?
     @State private var loading = true
     @State private var showingLog = false
@@ -363,7 +362,7 @@ private struct ActivityDetail: View {
                 case .privacy, .security: Button("Open Security") { model.requestedSection = .security }
                 case .schedule: Button("Open Schedule") { model.requestedSection = .schedule }
                 case .restore: Button("Open Restore") { model.requestedSection = .restore }
-                case .settings: Button("Open Settings…") { openSettings() }
+                case .settings: Button("Open Settings") { model.requestedSection = .settings }
                 case .superseded, .none: EmptyView()
                 }
                 if ActivityLogInspector.label(for: run) != nil {

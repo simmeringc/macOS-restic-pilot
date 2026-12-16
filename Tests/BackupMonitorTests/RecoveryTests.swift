@@ -13,6 +13,46 @@ import Testing
                         hostname: "fixture", paths: ["/home"], tags: nil, summary: nil)
     }
 
+    private func node(_ name: String, size: Int64? = nil) -> SnapshotNode {
+        SnapshotNode(name: name, type: size == nil ? "dir" : "file", path: "/home/" + name,
+                     size: size, mtime: Date(timeIntervalSince1970: 1))
+    }
+
+    @Test func restoreRowsKeepFoldersFirstAcrossSortOrders() {
+        let nodes = [node("a.txt", size: 10), node("z"), node("b.txt", size: 30), node("c")]
+        let byName = [KeyPathComparator(\SnapshotNode.name, comparator: .localizedStandard)]
+        let bySize = [KeyPathComparator(\SnapshotNode.sortSize, order: .reverse)] + byName
+        #expect(RestoreView.sortedRows(nodes: nodes, search: "", sortOrder: byName).map(\.name)
+                == ["c", "z", "a.txt", "b.txt"])
+        #expect(RestoreView.sortedRows(nodes: nodes, search: "", sortOrder: bySize).map(\.name)
+                == ["c", "z", "b.txt", "a.txt"])
+    }
+
+    @Test func restoreRowsFilterNamesCaseInsensitively() {
+        let nodes = [node("notes 10.txt", size: 2), node("Notes 2.txt", size: 1), node("My Notes"), node("Other")]
+        let order = [KeyPathComparator(\SnapshotNode.name, comparator: .localizedStandard)]
+        #expect(RestoreView.sortedRows(nodes: nodes, search: "NOTES", sortOrder: order).map(\.name)
+                == ["My Notes", "Notes 2.txt", "notes 10.txt"])
+        #expect(RestoreView.sortedRows(nodes: nodes, search: "home", sortOrder: order).isEmpty)
+        #expect(RestoreView.sortedRows(nodes: [], search: "", sortOrder: order).isEmpty)
+    }
+
+    @Test @MainActor func restoreIconKeysGroupFoldersAndNormalizeExtensions() {
+        #expect(FileIconCache.Key(node("Books.pdf")) == .folder)
+        #expect(FileIconCache.Key(node("a.PDF", size: 1)) == .file("pdf"))
+        #expect(FileIconCache.Key(node("b.pdf", size: 4)) == FileIconCache.Key(node("a.PDF", size: 1)))
+        #expect(FileIconCache.Key(node("archive.tar.GZ", size: 2)) == .file("gz"))
+        #expect(FileIconCache.Key(node("README", size: 1)) == .file(""))
+        #expect(FileIconCache.Key(node(".hidden", size: 1)) == .file(""))
+    }
+
+    @Test func compactionCadenceReflectsConfiguredDays() {
+        #expect(ScheduleView.compactionCadence(days: 1) == "daily")
+        #expect(ScheduleView.compactionCadence(days: 7) == "weekly")
+        #expect(ScheduleView.compactionCadence(days: 2) == "every 2 days")
+        #expect(ScheduleView.compactionCadence(days: 90) == "every 90 days")
+    }
+
     @Test func reservesExactlyOnce() throws {
         let folder = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
         try RestoreJob.reserve(folder)

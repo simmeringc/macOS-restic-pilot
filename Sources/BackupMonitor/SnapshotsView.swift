@@ -65,7 +65,14 @@ struct SnapshotsView: View {
                     .inspectorColumnWidth(min: 300, ideal: 340)
             }
         }
-        .toolbar { ToolbarItem { HostPicker() }; RepositoryRefreshButton() }
+        .toolbar {
+            ToolbarItem { LocalIndexButton() }
+            ToolbarItem { ArchivePicker() }
+            ToolbarItem { HostPicker().environment(\.showsArchivePicker, false) }
+            RepositoryRefreshButton()
+            // Keep recovery tools ahead of backup in the overflow order on narrow windows.
+            BackUpNowButton()
+        }
         .navigationTitle("Snapshots")
         .navigationSubtitle("\(model.snapshots.count) in \(model.archive?.folder.lastPathComponent ?? Paths.config.place)")
     }
@@ -194,6 +201,18 @@ struct RepositoryStatusOverlay: View {
     }
 }
 
+struct LocalIndexButton: View {
+    @Environment(BackupModel.self) private var model
+
+    var body: some View {
+        Button { model.showingBackupHistory = true } label: {
+            Label("Local Index", systemImage: "cylinder.split.1x2")
+                .labelStyle(.titleAndIcon)
+        }
+        .help("Search local backup index and file history")
+    }
+}
+
 struct RepositoryRefreshButton: ToolbarContent {
     @Environment(BackupModel.self) private var model
     var body: some ToolbarContent {
@@ -202,6 +221,7 @@ struct RepositoryRefreshButton: ToolbarContent {
                 Task { await model.loadRepository() }
             } label: {
                 Label("Refresh", systemImage: "arrow.clockwise")
+                    .labelStyle(.titleAndIcon)
             }
             .disabled(model.loadingRepository || model.archive != nil)
             .help(model.repositoryLoadedAt.map { "Updated \(Format.relative($0).lowercased())" } ?? "Read the repository")

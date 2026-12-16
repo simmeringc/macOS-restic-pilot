@@ -44,6 +44,35 @@ private func copyPaths(_ paths: [String]) {
     NSPasteboard.general.setString(paths.joined(separator: "\n"), forType: .string)
 }
 
+@MainActor
+final class FileIconCache {
+    static let shared = FileIconCache()
+
+    enum Key: Hashable {
+        case folder
+        case file(String)
+
+        init(_ node: SnapshotNode) {
+            self = node.isDirectory ? .folder : .file((node.name as NSString).pathExtension.lowercased())
+        }
+    }
+
+    private var icons: [Key: NSImage] = [:]
+
+    func icon(for node: SnapshotNode) -> NSImage {
+        let key = Key(node)
+        if let icon = icons[key] { return icon }
+        let type: UTType = switch key {
+        case .folder: .folder
+        case .file(let ext): UTType(filenameExtension: ext) ?? .data
+        }
+        let icon = NSWorkspace.shared.icon(for: type)
+        if icons.count >= 256, let evicted = icons.keys.first { icons.removeValue(forKey: evicted) }
+        icons[key] = icon
+        return icon
+    }
+}
+
 /// Browse any snapshot like a folder and restore files or folders into a new folder.
 struct RestoreView: View {
     /// Where the browser opens; the screenshot renderer sets it.
@@ -73,6 +102,7 @@ struct RestoreView: View {
     @State private var loadedKey: Location?
     private var nodes: [SnapshotNode] { loadedKey == locationKey ? listingNodes : [] }
     @State private var listingNodes: [SnapshotNode] = []
+    @State private var cachedRows: [SnapshotNode] = []
     @State private var exists = true
     @State private var loading = false
     @State private var error: String?
@@ -87,33 +117,46 @@ struct RestoreView: View {
     private var root: String { snapshot?.browserRoot(home: Self.home) ?? Self.home }
     private var snapshot: Snapshot? { Snapshot.resolve(snapshotID, in: model.snapshots) }
 
+    private func updateRows() {
+        cachedRows = Self.sortedRows(nodes: nodes, search: search, sortOrder: sortOrder)
+    }
+
+    // A new location must hide the previous rows immediately, even before load() starts.
+    private var rows: [SnapshotNode] { loadedKey == locationKey ? cachedRows : [] }
+
     /// Folders first, then the chosen sort; filtered by the search field.
-    private var rows: [SnapshotNode] {
+    nonisolated static func sortedRows(nodes: [SnapshotNode], search: String,
+                                       sortOrder: [KeyPathComparator<SnapshotNode>]) -> [SnapshotNode] {
         let filtered = search.isEmpty ? nodes : nodes.filter { $0.name.localizedCaseInsensitiveContains(search) }
         let sorted = filtered.sorted(using: sortOrder)
         return sorted.filter(\.isDirectory) + sorted.filter { !$0.isDirectory }
     }
 
-    private var selectedNodes: [SnapshotNode] { nodes.filter { selection.contains($0.id) } }
+    private var selectedNodes: [SnapshotNode] { selection.isEmpty ? [] : nodes.filter { selection.contains($0.id) } }
 
-    var body: some View {
+    private var browser: some View {
         VStack(spacing: 0) {
+            // Match the native 24-point row estimate (16 points plus cell insets).
+            // Fractional text heights otherwise shift the scroll range as rows appear.
             Table(rows, selection: $selection, sortOrder: $sortOrder) {
                 TableColumn("Name", value: \.name, comparator: .localizedStandard) { node in
                     Label {
                         Text(node.name)
                     } icon: {
-                        Image(nsImage: icon(for: node)).resizable().frame(width: 16, height: 16)
+                        Image(nsImage: FileIconCache.shared.icon(for: node)).resizable().frame(width: 16, height: 16)
                     }
+                    .frame(height: 16)
                 }
                 .width(min: 160)
                 TableColumn("Size", value: \.sortSize) { node in
                     Text(node.isDirectory ? "—" : Format.bytes(node.size)).monospacedDigit().foregroundStyle(.secondary)
+                        .frame(height: 16)
                 }
                 .width(min: 60, ideal: 70, max: 90)
                 TableColumn("Modified", value: \.mtime) { node in
                     Text(node.mtime.formatted(.dateTime.year().month(.abbreviated).day().hour().minute()))
                         .monospacedDigit().foregroundStyle(.secondary)
+                        .frame(height: 16)
                 }
                 .width(min: 150, ideal: 160, max: 190)
             }
@@ -129,28 +172,39 @@ struct RestoreView: View {
                 }
             }
             .overlay { overlay }
-            // At the bottom, like Finder's path bar, so the table meets the toolbar cleanly.
             Divider()
             PathBar(directory: directory, home: root, open: open)
                 .background(.bar)
         }
-        // Always open, so the table keeps its width; it shows the snapshot when nothing is selected.
-        .inspector(isPresented: .constant(true)) {
-            Group {
-                if let snapshot {
-                    RestoreInspector(snapshot: snapshot, isLatest: snapshot.id == model.snapshots.first?.id,
-                                     directory: directory, items: selectedNodes, enqueue: enqueue, showVersion: { source, path in
-                                         snapshotID = source.id
-                                         reveal(path, source: source)
-                                     }) { items, source, measured in
-                        model.restoreJob = RestoreJob(snapshot: source, directory: directory, items: items, measured: measured)
-                    }
-                } else {
-                    Color.clear
-                }
+    }
+
+    @ViewBuilder private var inspector: some View {
+        if let snapshot {
+            RestoreInspector(snapshot: snapshot, isLatest: snapshot.id == model.snapshots.first?.id,
+                             directory: directory, items: selectedNodes, enqueue: enqueue, showVersion: { source, path in
+                                 snapshotID = source.id
+                                 reveal(path, source: source)
+                             }) { items, source, measured in
+                model.restoreJob = RestoreJob(snapshot: source, directory: directory, items: items, measured: measured)
             }
-            .inspectorColumnWidth(min: 280, ideal: 320)
+        } else {
+            Color.clear
         }
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            recoveryBar
+            Divider()
+            // Span both panes with the bar, keeping the inspector independently resizable.
+            HSplitView {
+                browser.frame(minWidth: 240).layoutPriority(1)
+                inspector.frame(minWidth: 280, idealWidth: 320, maxWidth: 420)
+            }
+            .frame(minWidth: 521, maxWidth: .infinity)
+        }
+        .onChange(of: search) { updateRows() }
+        .onChange(of: sortOrder) { updateRows() }
         .searchable(text: $search, placement: .toolbar, prompt: "Filter this folder")
         .toolbar {
             ToolbarItemGroup(placement: .navigation) {
@@ -171,29 +225,7 @@ struct RestoreView: View {
                 .disabled(snapshot == nil || directory == root || directory == "/")
                 .help("Enclosing folder (⌘↑)")
             }
-            ToolbarItem {
-                Button { finding = true } label: { Label("Find in Snapshots", systemImage: "doc.text.magnifyingglass") }
-                    .disabled(snapshot == nil).help("Find files, including deleted items")
-            }
-            ToolbarItem {
-                Button { showingRecent.toggle() } label: { Label("Recent Restores", systemImage: "clock.badge.checkmark") }
-                    .help("Recent Restores")
-                    .popover(isPresented: $showingRecent) { RecentRestoresView() }
-            }
-            ToolbarItem {
-                Button { showingQueue = true } label: {
-                    HStack(spacing: 4) {
-                        Image(systemName: "list.bullet.rectangle")
-                        if queue.pendingCount > 0 {
-                            Text(queue.pendingCount.formatted()).font(.caption.bold()).monospacedDigit()
-                                .padding(.horizontal, 5).background(.quaternary, in: Capsule())
-                        }
-                    }
-                }
-                .accessibilityLabel("Restore Queue, \(queue.pendingCount) pending")
-                .help("Restore Queue")
-            }
-            ToolbarItem { HostPicker() }
+            ToolbarItem { HostPicker().environment(\.showsArchivePicker, false) }
             ToolbarItem { SnapshotMenu(selection: $snapshotID) }
         }
         .sheet(isPresented: $showingQueue) { RestoreQueueSheet(queue: queue) }
@@ -232,6 +264,36 @@ struct RestoreView: View {
         .navigationTitle("Restore")
         .navigationSubtitle((model.archive.map { $0.folder.lastPathComponent + " · " } ?? "") + (snapshot.map { $0.id == model.snapshots.first?.id ? "Latest snapshot · \($0.shortID)"
                                                                              : "Snapshot from \(Format.relative($0.time).lowercased()) · \($0.shortID)" } ?? ""))
+    }
+
+    private var recoveryBar: some View {
+        let count = queue.pendingCount
+        return GeometryReader { proxy in
+            let compact = proxy.size.width < 650
+            HStack(spacing: compact ? 3 : 6) {
+                Button { finding = true } label: { Label("Find in Snapshots", systemImage: "magnifyingglass") }
+                    .disabled(snapshot == nil).help("Find files, including deleted items")
+                LocalIndexButton()
+                Button { showingRecent.toggle() } label: { Label("Recent Restores", systemImage: "clock.badge.checkmark") }
+                    .popover(isPresented: $showingRecent) { RecentRestoresView() }
+                Button { showingQueue = true } label: {
+                    Label(count > 0 ? "Restore Queue (\(count))" : "Restore Queue", systemImage: "tray.and.arrow.down")
+                        .monospacedDigit()
+                }
+                .accessibilityLabel("Restore Queue, \(count) pending")
+                Spacer(minLength: 8)
+                ArchivePicker().layoutPriority(-1)
+            }
+            .labelStyle(.titleAndIcon)
+            .buttonStyle(.bordered)
+            .controlSize(compact ? .mini : .small)
+            .lineLimit(1)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+        .frame(height: 24)
+        .padding(.horizontal, 12)
+        .padding(.vertical, 7)
+        .background(.bar)
     }
 
     @ViewBuilder private var overlay: some View {
@@ -286,6 +348,7 @@ struct RestoreView: View {
         guard let snapshot else { return }
         let key = locationKey
         loadedKey = nil
+        cachedRows = []
         loading = true
         error = nil
         selection = []
@@ -295,6 +358,8 @@ struct RestoreView: View {
             loadedKey = key
             exists = listing.exists
             listingNodes = listing.children
+            // Publish rows with their selection so the table can reveal the requested path.
+            updateRows()
             defer { pendingPath = nil }
             if let id = pendingPath ?? start?.selection, nodes.contains(where: { $0.id == id }) { selection = [id] }
         } catch is CancellationError {
@@ -350,12 +415,6 @@ struct RestoreView: View {
         let items = nodes.filter { ids.contains($0.id) }
         guard let snapshot, !items.isEmpty else { return }
         model.restoreJob = RestoreJob(snapshot: snapshot, directory: directory, items: items)
-    }
-
-    private func icon(for node: SnapshotNode) -> NSImage {
-        if node.isDirectory { return NSWorkspace.shared.icon(for: .folder) }
-        let type = UTType(filenameExtension: (node.name as NSString).pathExtension) ?? .data
-        return NSWorkspace.shared.icon(for: type)
     }
 }
 
@@ -490,7 +549,7 @@ private struct SnapshotMenu: View {
             }
         } label: {
             Label(current.map { $0.time.formatted(.dateTime.month(.abbreviated).day().hour().minute()) } ?? "Snapshot",
-                  systemImage: "clock.arrow.circlepath")
+                  systemImage: "calendar")
                 .labelStyle(.titleAndIcon)
         }
         .help("Choose the snapshot to browse")
@@ -590,7 +649,7 @@ private struct RestoreInspector: View {
         Section {
             Label("Select files or folders to restore them.", systemImage: "cursorarrow.click")
             Label("Double-click a folder to open it.", systemImage: "folder")
-            Label("Pick an older snapshot from the toolbar to go back in time.", systemImage: "clock.arrow.circlepath")
+            Label("Pick an older snapshot from the toolbar to go back in time.", systemImage: "arrow.uturn.backward")
         } header: {
             Text("How to restore")
         }

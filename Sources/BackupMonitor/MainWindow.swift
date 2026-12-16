@@ -9,6 +9,7 @@ enum SidebarItem: String, CaseIterable, Identifiable {
     case coverage = "Coverage"
     case schedule = "Schedule"
     case security = "Security"
+    case settings = "Settings"
     var id: String { rawValue }
     var symbol: String {
         switch self {
@@ -20,6 +21,7 @@ enum SidebarItem: String, CaseIterable, Identifiable {
         case .coverage: "folder.badge.gearshape"
         case .schedule: "calendar.badge.clock"
         case .security: "lock.shield"
+        case .settings: "gear"
         }
     }
     /// File-name-safe name for snapshot images.
@@ -66,9 +68,7 @@ struct MainWindow: View {
             List(selection: $section) {
                 Section("Monitor") { links([.overview, .activity, .storage]) }
                 Section("Recovery") { links([.snapshots, .restore, .coverage]) }
-                Section("System") { links([.schedule, .security]); SettingsLink {
-                    Label { Text("Settings") } icon: { Image(systemName: "gear").foregroundStyle(Color.accentColor) }
-                }.buttonStyle(.plain) }
+                Section("System") { links([.schedule, .security, .settings]) }
             }
             .navigationSplitViewColumnWidth(min: 180, ideal: 200)
         } detail: {
@@ -81,6 +81,7 @@ struct MainWindow: View {
             case .coverage: CoverageView(initialExpanded: coverageFolders).id(coverageFolders)
             case .schedule: ScheduleView()
             case .security: SecurityView()
+            case .settings: MonitorSettings()
             }
         }
         .groupBoxStyle(CardGroupBoxStyle())
@@ -96,6 +97,12 @@ struct MainWindow: View {
         .onChange(of: model.requestedSection, initial: true) { _, requested in
             if let requested { section = requested; model.requestedSection = nil }
         }
+        .onChange(of: model.showingBackupHistory, initial: true) { _, requested in
+            guard requested else { return }
+            historyPath = nil
+            showingHistory = true
+            model.showingBackupHistory = false
+        }
         .onChange(of: FinderService.shared.requestedPath, initial: true) { _, path in
             guard let path else { return }
             historyPath = path
@@ -110,25 +117,8 @@ struct MainWindow: View {
             .id(model.restoreScope)
         }
         .toolbar {
-            ToolbarItem {
-                Button {
-                    historyPath = nil
-                    showingHistory = true
-                } label: {
-                    Label("Backup History", systemImage: "doc.text.magnifyingglass")
-                }
-                .help("Search backup history and manage the local index")
-            }
-            if section != .overview && section != .restore && section != .activity {
-                ToolbarItem {
-                    Button {
-                        Task { await model.backUpNow() }
-                    } label: {
-                        Label(model.startingBackup ? "Starting…" : "Back Up Now", systemImage: "arrow.clockwise.circle")
-                    }
-                    .disabled(model.isBackingUp || model.startingBackup || model.recoveryRunning)
-                    .help(model.isBackingUp ? "A backup is already running" : "Start a backup now")
-                }
+            if let section, [.storage, .coverage, .schedule, .security].contains(section) {
+                BackUpNowButton()
             }
         }
     }
@@ -154,6 +144,23 @@ struct MainWindow: View {
             }
             model.requestedSection = .restore
         case nil: break
+        }
+    }
+}
+
+struct BackUpNowButton: ToolbarContent {
+    @Environment(BackupModel.self) private var model
+
+    var body: some ToolbarContent {
+        ToolbarItem {
+            Button {
+                Task { await model.backUpNow() }
+            } label: {
+                Label(model.startingBackup ? "Starting…" : "Back Up Now", systemImage: "arrow.up.to.line")
+                    .labelStyle(.titleAndIcon)
+            }
+            .disabled(model.isBackingUp || model.startingBackup || model.recoveryRunning)
+            .help(model.isBackingUp ? "A backup is already running" : "Start a backup now")
         }
     }
 }

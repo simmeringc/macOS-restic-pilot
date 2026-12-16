@@ -118,8 +118,9 @@ final class BackupModel {
     private(set) var progress: LiveProgress?
     private(set) var refreshedAt: Date?
     private(set) var startingBackup = false
-    /// Set by the menu panel to open the window on a section.
+    /// Navigation requests from commands, notifications and other sections.
     var requestedSection: SidebarItem?
+    var showingBackupHistory = false
     var activityDay: Date?
     var revealPath: String?
     var requestedSnapshotID: Snapshot.ID?

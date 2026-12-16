@@ -19,12 +19,19 @@ struct ScheduleView: View {
                 set: { open in if open { expanded.insert(id) } else { expanded.remove(id) } })
     }
 
+    nonisolated static func compactionCadence(days: Int) -> String {
+        switch days {
+        case 1: "daily"
+        case 7: "weekly"
+        default: "every \(days) days"
+        }
+    }
+
     struct MirrorInfo: Sendable { let files: Int; let updated: Date?; let brewEntries: Int }
 
     var body: some View {
         Form {
             SetupSection()
-            SettingsLink { Text("Open Settings…") }
             Section {
                 DisclosureGroup(isExpanded: isOpen("backup")) {
                     JobFiles(scripts: BackupScript.backupJob, files: files)
@@ -62,6 +69,7 @@ struct ScheduleView: View {
                 LabeledContent("One per hour", value: "kept \(BackupConfig.describe(Paths.config.keepHourly))")
                 LabeledContent("One a day", value: "kept \(BackupConfig.describe(Paths.config.keepDaily))")
                 LabeledContent("After that", value: "hidden in B2 for the bucket's lifecycle period, then deleted")
+                LabeledContent("Compaction", value: Self.compactionCadence(days: Paths.config.pruneIntervalDays))
                 LabeledContent("Data check", value: "monthly, \(Paths.config.checkSubset) re-downloaded")
                 LabeledContent("Restore test", value: "monthly, \(Paths.config.restoreTestFiles) random files compared")
             }
