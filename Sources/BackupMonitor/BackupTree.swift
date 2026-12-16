@@ -45,8 +45,8 @@ struct CoverageEvidence: Sendable {
         return assessment
     }
 
-    func assess(_ url: URL, confirmed: Bool = false, inheritedExclusion: String? = nil) -> Assessment {
-        let path = ExcludeRules.highlightKey(url.path)
+    func assess(_ url: URL, confirmed: Bool = false, inheritedExclusion: String? = nil, diskPath: String? = nil) -> Assessment {
+        let path = diskPath ?? ExcludeRules.highlightKey(url.path)
         var info = stat()
         guard lstat(path, &info) == 0 else { return Assessment(.unverified, "Unreadable or no longer available") }
         let directory = info.st_mode & S_IFMT == S_IFDIR
@@ -60,7 +60,7 @@ struct CoverageEvidence: Sendable {
             return Assessment(.notBackedUp, "Outside the selected folders")
         }
         if let problem = rules.problem { return Assessment(.unverified, problem) }
-        if let reason = inheritedExclusion ?? rules.reason(for: url, isDirectory: directory) {
+        if let reason = inheritedExclusion ?? rules.reason(forPath: path, isDirectory: directory) {
             return Assessment(.excluded, reason)
         }
         guard let snapshotPaths, !snapshotPaths.isEmpty || snapshotTime != nil else {
@@ -128,9 +128,18 @@ struct BackupTreeNode: Identifiable, Sendable {
     var inherits: Coverage?
     private var evidence: CoverageEvidence? = nil
 
+    func highlight(skipped: Set<String>?, holders: Set<String>?) -> RowHighlight? {
+        if let key { return RowHighlight.of(key: key, skipped: skipped, holders: holders) }
+        // The virtual hidden folder has no filesystem key of its own.
+        return fixedChildren?.contains { $0.highlight(skipped: skipped, holders: holders) != nil } == true ? .contains : nil
+    }
+
     var state: Coverage { inherits ?? coverage }
     var isExpandable: Bool { fixedChildren != nil || (url != nil && !isFile) }
-    var key: String? { url.map { ExcludeRules.highlightKey($0.path) } }
+    // URL can decompose Unicode. Preserve the directory listing's original bytes for
+    // matching, while row IDs and sets use Swift's canonically equivalent strings.
+    private var diskPath: String? = nil
+    var key: String? { diskPath ?? url.map { ExcludeRules.highlightKey($0.path) } }
 
     nonisolated static var mirrorHome: URL? { Paths.configMirror?.appending(path: "home") }
 
@@ -175,17 +184,21 @@ struct BackupTreeNode: Identifiable, Sendable {
         let group: Coverage = states.count == 1 && !states.contains(.verified) ? (states.first ?? .unverified) : .partial
         visible.append(BackupTreeNode(id: "home/.hidden", name: "Hidden files and folders",
                                       detail: summary.joined(separator: ", "), coverage: group, fixedChildren: hidden))
-        return BackupTreeNode(id: "home", name: homeURL.lastPathComponent, detail: homeURL.path, coverage: .home,
-                              fixedChildren: visible)
+        var root = BackupTreeNode(id: "home", name: homeURL.lastPathComponent, detail: homeURL.path, coverage: .home,
+                                  url: homeURL, fixedChildren: visible)
+        if configured.contains("."), evidence.rules.problem == nil, !ExcludeRules.hasCacheTag(homeURL.path) {
+            root.exclusionRule = evidence.rules.decidingRule(forPath: homeURL.path)
+        }
+        return root
     }
 
     private static func makeNode(_ entry: Entry, id: String, url: URL, copy: URL?,
                                  evidence: CoverageEvidence, inheritedExclusion: String? = nil) -> BackupTreeNode {
-        let status = evidence.assess(url, inheritedExclusion: inheritedExclusion)
+        let status = evidence.assess(url, inheritedExclusion: inheritedExclusion, diskPath: entry.path)
         var node = BackupTreeNode(id: id, name: entry.name, detail: status.detail, coverage: status.coverage,
                                   url: url, isFile: !entry.isDirectory)
         if status.coverage == .excluded, inheritedExclusion == nil, status.detail != ExcludeRules.cacheReason {
-            node.exclusionRule = evidence.rules.decidingRule(forPath: url.path)
+            node.exclusionRule = evidence.rules.decidingRule(forPath: entry.path)
         }
         if status.coverage == .notBackedUp, let copy {
             if id == "home/Library" {
@@ -206,6 +219,7 @@ struct BackupTreeNode: Identifiable, Sendable {
                 node.detail = "Excludes " + listExcludes(excludes)
             }
         }
+        node.diskPath = entry.path
         node.evidence = evidence
         return node
     }
@@ -298,7 +312,7 @@ struct BackupTreeNode: Identifiable, Sendable {
         guard let url = node.url, var evidence = node.evidence else { return node.fixedChildren ?? [] }
         if let rules { evidence.rules = rules }
         let items: [Entry]
-        do { items = try entries(in: url, rules: evidence.rules) }
+        do { items = try entries(in: url, rules: evidence.rules, parent: node.key) }
         catch { return [unreadable(id: node.id + "/", name: "Unreadable folder", error: error)] }
         return items.map { entry in
             let copy = node.mirrorURL?.appending(path: entry.name)
@@ -310,16 +324,18 @@ struct BackupTreeNode: Identifiable, Sendable {
         }
     }
 
-    private struct Entry: Sendable { let name: String; let isDirectory: Bool }
+    private struct Entry: Sendable { let name: String; let path: String; let isDirectory: Bool }
     private static func ignored(_ name: String) -> Bool { name == ".DS_Store" || name == ".localized" }
 
-    private static func entries(in url: URL, rules: ExcludeRules? = nil) throws -> [Entry] {
-        try FileManager.default.contentsOfDirectory(atPath: url.path(percentEncoded: false))
-            .filter { !ignored($0) || rules?.decidingRule(forPath: url.appending(path: $0).path) != nil }
+    private static func entries(in url: URL, rules: ExcludeRules? = nil, parent: String? = nil) throws -> [Entry] {
+        let directory = parent ?? ExcludeRules.highlightKey(url.path(percentEncoded: false))
+        return try FileManager.default.contentsOfDirectory(atPath: directory)
             .compactMap { name -> Entry? in
                 let type = itemType(url.appending(path: name))
                 guard type != S_IFSOCK else { return nil }
-                return Entry(name: name, isDirectory: type == S_IFDIR)
+                let path = (directory == "/" ? "/" : directory + "/") + name
+                if ignored(name), type != S_IFDIR || rules == nil, rules?.decidingRule(forPath: path) == nil { return nil }
+                return Entry(name: name, path: path, isDirectory: type == S_IFDIR)
             }
             .sorted { lhs, rhs in
                 if lhs.isDirectory != rhs.isDirectory { return lhs.isDirectory }
@@ -329,7 +345,7 @@ struct BackupTreeNode: Identifiable, Sendable {
 
     /// The item's type (S_IFDIR, S_IFREG, S_IFLNK, S_IFSOCK…) without following links, or nil
     /// when nothing is there.
-    private static func itemType(_ url: URL) -> mode_t? {
+    static func itemType(_ url: URL) -> mode_t? {
         var info = stat()
         return lstat(url.path(percentEncoded: false), &info) == 0 ? info.st_mode & S_IFMT : nil
     }
@@ -404,8 +420,10 @@ extension ExclusionGroup {
     func loadedMatches(tree: BackupTreeNode, loaded: [String: [BackupTreeNode]]) -> ExclusionCounter.Result {
         var result = ExclusionCounter.Result()
         func visit(_ node: BackupTreeNode) {
-            if let index = node.exclusionRule, ruleIndexes.contains(index), let key = node.key {
-                result.record(key, group: id, pathLimit: ExclusionCounter.pathLimit)
+            if let index = node.exclusionRule {
+                if ruleIndexes.contains(index), let key = node.key {
+                    result.record(key, group: id, pathLimit: ExclusionCounter.pathLimit)
+                }
                 return
             }
             (node.fixedChildren ?? loaded[node.id])?.forEach(visit)
@@ -441,6 +459,26 @@ struct ExclusionMatches: Equatable {
     }
 }
 
+/// A completed focused search can be conclusive even if unrelated folders made Count Items partial.
+extension ExclusionCounter.Result {
+    func emptyMessage(for group: ExclusionGroup, groups: [ExclusionGroup]) -> String {
+        let title = ExcludeRules.shortReason(group.reason)
+        let parents = groups.filter { obstacles.contains(.excludedBy($0.id)) }
+        var reasons = parents.map { "Already skipped by “\(ExcludeRules.shortReason($0.reason))”." }
+        if obstacles.contains(.cacheTag) { reasons.append("A cache folder is already skipped by CACHEDIR.TAG.") }
+        if obstacles.contains(.negated) { reasons.append("A later ! rule puts matching items back.") }
+        if obstacles.contains(.socket) { reasons.append("Sockets are omitted from Coverage.") }
+        if obstacles.contains(.symlink) { reasons.append("The backup doesn’t follow symbolic links.") }
+        if obstacles.contains(.spelling) { reasons.append("Check capitalization and Unicode spelling against the name on disk.") }
+        if obstacles.contains(.outsideRoots) { reasons.append("The rule is outside the selected backup folders.") }
+        if truncated { reasons.append("Scan limit reached.") }
+        if unreadableCount > 0 { reasons.append("Some paths couldn’t be read.") }
+        if reasons.isEmpty { return "No matching files or folders on disk for “\(title)” in the selected backup folders." }
+        let scope = truncated || unreadableCount > 0 ? " in the scanned folders" : ""
+        return "No matches for “\(title)”\(scope). " + reasons.joined(separator: " ")
+    }
+}
+
 struct CoverageView: View {
     @Environment(BackupModel.self) private var model
     @State private var tree: BackupTreeNode?
@@ -466,11 +504,17 @@ struct CoverageView: View {
     @State private var inspectVersion = UUID()
     @State private var selectedExclusion: Int?
     @State private var activeMatches = ExclusionCounter.Result()
+    @State private var focusTask: Task<Void, Never>?
+    @State private var focused: ExclusionCounter.Result?
+    @State private var inspectedPath: String?
+    @State private var scanCancelled = false
     @State private var revealNonce = UUID()
     @State private var checkRequest: CoverageCheck.Request?
     @State private var verifiedSnapshot: String?
     @State private var matches = ExclusionMatches()
     @State private var revealError = false
+    @State private var presentedMatch: String?
+    @State private var retriedReveal: UUID?
     @State private var verified: Set<String> = []
     @State private var checkVersion = UUID()
     @State private var nestedVerified = 0
@@ -483,6 +527,16 @@ struct CoverageView: View {
         guard let tree else { return [] }
         return CoverageRowItem.rows(tree: tree, loaded: loaded, expanded: expanded,
                                     mode: mode, query: query, collapsed: collapsed)
+    }
+
+    private var displayedGroups: [ExclusionGroup] {
+        // The timestamped count may predate a new file or omit paths found by the focused walk.
+        guard let id = selectedExclusion, let index = groups.firstIndex(where: { $0.id == id }),
+              let counted = groups[index].matches, counted < matches.paths.count else { return groups }
+        var updated = groups
+        updated[index].matches = matches.paths.count
+        updated[index].partial = true
+        return updated
     }
 
     private var latest: Snapshot? { model.repoError == nil ? model.localSnapshot : nil }
@@ -498,12 +552,12 @@ struct CoverageView: View {
             header
             matchControls
             Divider()
-            folderList
+            folderList.overlay(alignment: .top) { matchNotice }
         }
         .onGeometryChange(for: Bool.self) { $0.size.width < 355 } action: { compact = $0 }
         .inspector(isPresented: $showingExclusions) {
-            ExclusionsSection(groups: groups, entry: countEntry, counting: countTask != nil,
-                              available: canCount, rules: rules, selected: $selectedExclusion,
+            ExclusionsSection(groups: displayedGroups, entry: countEntry, counting: countTask != nil,
+                              available: canCount, rules: rules, selected: Binding(get: { selectedExclusion }, set: { highlight($0) }),
                               query: $ruleQuery, inspectVersion: inspectVersion,
                               count: count, cancel: cancelCount)
                 .inspectorColumnWidth(min: 280, ideal: 330, max: 420)
@@ -516,15 +570,6 @@ struct CoverageView: View {
             if mode == "Verified" { mode = "All" }
         }
         .task(id: TreeInput(settings: settings, snapshot: latest, checkVersion: checkVersion)) { await rebuild() }
-        .onChange(of: selectedExclusion) {
-            if selectedExclusion != nil {
-                mode = "All"
-                query = ""
-                revealNonce = UUID()
-            }
-            selectMatches()
-            scanIfNeeded()
-        }
         .onChange(of: mode) { collapsed.removeAll() }
         .onChange(of: query) { collapsed.removeAll() }
         .onDisappear { cancelCount() }
@@ -581,10 +626,18 @@ struct CoverageView: View {
     private var folderList: some View {
         ScrollViewReader { proxy in
             List(rows) { row in
+                let current = !revealError && matches.current != nil && row.node.key == matches.current
                 CoverageRow(node: row.node, depth: row.depth, compact: compact, isExpanded: row.expanded,
                             isLoading: loading.contains(row.id), isEmpty: loaded[row.id]?.isEmpty == true,
-                            highlight: highlight(of: row.node),
-                            current: matches.current != nil && row.node.key == matches.current) { toggle(row) }
+                            highlight: revealError ? nil : selectedExclusion.flatMap {
+                                row.node.highlight(skipped: activeMatches.skipped[$0], holders: activeMatches.holders[$0])
+                            },
+                            current: current) { toggle(row) }
+                    .onChange(of: current, initial: true) {
+                        if current { presentedMatch = row.id }
+                        else if presentedMatch == row.id { presentedMatch = nil }
+                    }
+                    .onDisappear { if presentedMatch == row.id { presentedMatch = nil } }
                     .contextMenu {
                         if let url = row.node.url {
                             Button("Check in Snapshot") { checkRequest = .init(url: url) }
@@ -600,12 +653,18 @@ struct CoverageView: View {
             .listStyle(.inset(alternatesRowBackgrounds: true))
             .task(id: RevealID(generation: generation, path: matches.current, nonce: revealNonce)) {
                 guard let target = await reveal(), !Task.isCancelled else { return }
-                // Wait for SwiftUI's List to commit newly expanded rows before scrolling.
-                try? await Task.sleep(for: .milliseconds(50))
-                guard !Task.isCancelled else { return }
-                withAnimation(.easeInOut(duration: 0.18)) {
-                    proxy.scrollTo(target, anchor: .center)
+                // A row can be in the data before the virtualized table can scroll to it.
+                // Retry only until its view appears, or report a failed reveal.
+                await Task.yield()
+                for delay in [40, 80, 160, 320] {
+                    guard !Task.isCancelled else { return }
+                    if rows.contains(where: { $0.id == target }) {
+                        proxy.scrollTo(target, anchor: .center)
+                    }
+                    try? await Task.sleep(for: .milliseconds(delay))
+                    if presentedMatch == target { return }
                 }
+                if !Task.isCancelled { revealError = true }
             }
         }
     }
@@ -657,68 +716,132 @@ struct CoverageView: View {
             .font(.caption).lineLimit(2).help(important.map(\.path).joined(separator: "\n"))
     }
 
-    // Only explicit Highlight and Inspect actions can start a scan here.
-    private func scanIfNeeded() {
-        if Self.shouldScan(selection: selectedExclusion, hasCount: countEntry != nil, counting: countTask != nil, canCount: canCount) {
+    private func inspect(_ item: ExcludeRules.ImportantExclusion) {
+        ruleQuery = ""
+        showingExclusions = true
+        inspectVersion = UUID()
+        highlight(item.groupID, preferred: item.path)
+    }
+
+    private func highlight(_ selection: Int?, preferred: String? = nil) {
+        focusTask?.cancel()
+        focusTask = nil
+        focused = nil
+        scanCancelled = false
+        revealError = false
+        revealNonce = UUID()
+        selectedExclusion = selection
+        inspectedPath = preferred.flatMap { path in
+            settings.map { ExcludeRules.highlightKey($0.home.appending(path: String(path.dropFirst(2))).path) }
+        }
+        selectMatches()
+        guard let selection else { return }
+        mode = "All"
+        query = ""
+        if Self.shouldScan(selection: selection, hasCount: countEntry != nil, counting: countTask != nil, canCount: canCount) {
             count()
+        }
+        guard selectedExclusion == selection, let settings, canCount,
+              let group = groups.first(where: { $0.id == selection }),
+              group.partial || group.matches == nil || group.matches == 0 else { return }
+        focusTask = Task { [rules] in
+            // Send the first hit immediately, without doing any directory I/O on the main actor.
+            let (stream, continuation) = AsyncStream<ExclusionCounter.Result>.makeStream()
+            let worker = Task.detached(priority: .userInitiated) {
+                let result = ExclusionCounter.focusedMatches(rules: rules, roots: settings.roots, groupID: selection) {
+                    continuation.yield($0)
+                }
+                continuation.yield(result)
+                continuation.finish()
+            }
+            await withTaskCancellationHandler {
+                for await result in stream {
+                    guard !Task.isCancelled else { return }
+                    focused = result
+                    selectMatches(keepingCurrent: true)
+                }
+            } onCancel: { worker.cancel() }
+            guard !Task.isCancelled else { return }
+            focusTask = nil
         }
     }
 
-    private func inspect(_ item: ExcludeRules.ImportantExclusion) {
-        mode = "All"
-        query = ""
-        ruleQuery = ""
-        showingExclusions = true
-        // Re-inspecting an existing selection does not fire onChange.
-        if selectedExclusion == item.groupID {
-            revealNonce = UUID()
-            selectMatches(keepingCurrent: true)
-            scanIfNeeded()
+    private var scanning: Bool { countTask != nil || focusTask != nil }
+
+    @ViewBuilder private var matchNotice: some View {
+        if let group = groups.first(where: { $0.id == selectedExclusion }), matches.current == nil || revealError {
+            let title = ExcludeRules.shortReason(group.reason)
+            let result = focused ?? countEntry?.result ?? ExclusionCounter.Result()
+            let conclusive = focused != nil && !result.partialGroups.contains(group.id)
+            let busy = scanning && !revealError && !conclusive
+            let message = if revealError { "Couldn’t show the path for “\(title)”. Recount to refresh the list." }
+                else if !canCount { rules.problem ?? "No backup folders are available. Check Settings." }
+                else if busy { "Scanning for “\(title)” matches…" }
+                else if scanCancelled { "Scan cancelled for “\(title)”." }
+                else { result.emptyMessage(for: group, groups: groups) }
+            HStack(spacing: 10) {
+                if busy { ProgressView().controlSize(.small) }
+                else {
+                    Image(systemName: revealError || result.truncated || result.unreadableCount > 0
+                          ? "exclamationmark.triangle.fill" : "magnifyingglass")
+                }
+                Text(message).font(.body.weight(.medium)).lineLimit(5)
+                    .fixedSize(horizontal: false, vertical: true).help(message)
+                Spacer(minLength: 0)
+                let actions = compact ? AnyLayout(VStackLayout()) : AnyLayout(HStackLayout())
+                actions {
+                    if busy { Button("Cancel", action: cancelCount) }
+                    else if revealError || scanCancelled { Button("Recount", action: count).disabled(!canCount || scanning) }
+                    Button("Clear") { highlight(nil) }
+                }.fixedSize()
+            }
+            .controlSize(.small).padding(12)
+            .background(Color(nsColor: .controlBackgroundColor), in: .rect(cornerRadius: 9))
+            .overlay { RoundedRectangle(cornerRadius: 9).stroke(Color.secondary.opacity(0.4)) }
+            .shadow(color: .black.opacity(0.16), radius: 5, y: 2)
+            .padding(10)
+            .accessibilityElement(children: .contain)
+            .onChange(of: message, initial: true) { AccessibilityNotification.Announcement(message).post() }
         }
-        selectedExclusion = item.groupID
-        inspectVersion = UUID()
-        // Only the Library callouts sit below the top level. Materialize that one folder
-        // so Inspect can reveal the skipped row even before the first count.
-        if countEntry == nil, item.path.hasPrefix("~/Library/"),
-           let library = tree?.fixedChildren?.first(where: { $0.id == "home/Library" }),
-           library.isExpandable, library.state != .excluded {
-            Task { _ = await load(library) }
-        }
+    }
+
+    private func move(_ step: Int) {
+        inspectedPath = nil
+        matches.move(step)
+        revealNonce = UUID()
     }
 
     @ViewBuilder private var matchControls: some View {
-        if let selectedExclusion, let group = groups.first(where: { $0.id == selectedExclusion }) {
+        if let selectedExclusion, matches.current != nil, !revealError || matches.paths.count > 1,
+           let group = groups.first(where: { $0.id == selectedExclusion }) {
             VStack(alignment: .leading, spacing: 4) {
                 let controls = compact ? AnyLayout(VStackLayout(alignment: .leading, spacing: 4)) : AnyLayout(HStackLayout())
                 controls {
                     Text(ExcludeRules.shortReason(group.reason)).lineLimit(1).help(group.reason)
                     if !compact { Spacer(minLength: 0) }
                     HStack {
-                        if countTask != nil {
+                        if scanning {
                             ProgressView().controlSize(.small)
-                            Text("Scanning for matches…").foregroundStyle(.secondary)
                             Button("Cancel", action: cancelCount)
                         } else if countEntry == nil {
                             Button("Count Items", action: count).disabled(!canCount)
-                        } else if matches.current == nil {
-                            Label(group.partial ? "No matches found in the scanned folders" : "No matching files or folders on disk",
-                                  systemImage: "info.circle")
-                                .foregroundStyle(.secondary)
                         }
-                        Button("Clear") { self.selectedExclusion = nil }
+                        if matches.paths.count == 1 && !revealError {
+                            Button("Show Match") { move(0) }
+                        }
+                        if !revealError { Button("Clear") { highlight(nil) } }
                     }.layoutPriority(1)
                 }
-                if matches.current != nil {
+                if matches.paths.count > 1 {
                     let layout = compact ? AnyLayout(VStackLayout(alignment: .leading, spacing: 3)) : AnyLayout(HStackLayout())
                     layout {
                         Text("\(matches.index + 1) of \(matches.paths.count)").monospacedDigit()
                             .accessibilityLabel("Match \(matches.index + 1) of \(matches.paths.count)")
                         HStack(spacing: 4) {
-                            Button("Previous match") { matches.move(-1); revealNonce = UUID() }
-                            Button("Next match") { matches.move(1); revealNonce = UUID() }
-                        }.disabled(matches.paths.count < 2)
+                            Button("Previous match") { move(-1) }
+                            Button("Next match") { move(1) }
+                        }
                     }
-                    if revealError { Text("Path unavailable. Recount to refresh.").foregroundStyle(.secondary) }
                 }
             }
             .font(.caption).controlSize(.small)
@@ -727,7 +850,6 @@ struct CoverageView: View {
     }
 
     private func selectMatches(keepingCurrent: Bool = false) {
-        revealError = false
         let current = keepingCurrent ? matches.current : nil
         activeMatches = ExclusionCounter.Result()
         guard let group = groups.first(where: { $0.id == selectedExclusion }) else {
@@ -738,47 +860,52 @@ struct CoverageView: View {
         if let tree {
             merged.merge(group.loadedMatches(tree: tree, loaded: loaded), group: group.id, pathLimit: ExclusionCounter.pathLimit)
         }
-        if countEntry == nil, let settings, rules.problem == nil, !settings.roots.isEmpty {
-            merged.merge(ExclusionCounter.anchoredMatches(rules: rules, roots: settings.roots, groupID: group.id),
-                         group: group.id, pathLimit: ExclusionCounter.pathLimit)
+        if let focused {
+            merged.merge(focused, group: group.id, pathLimit: ExclusionCounter.pathLimit)
         }
         activeMatches = merged
         matches = ExclusionMatches(merged.skipped[group.id] ?? [])
-        if let current, let index = matches.paths.firstIndex(of: current) { matches.index = index }
+        if let inspectedPath, let index = matches.paths.firstIndex(of: inspectedPath) {
+            matches.index = index
+        } else if let current, let index = matches.paths.firstIndex(of: current) { matches.index = index }
     }
 
     private func reveal() async -> String? {
         revealError = false
-        guard let tree, matches.current != nil else { return nil }
+        guard let tree, let path = matches.current else { return nil }
         let route = matches.route(home: settings?.home ?? Paths.home)
         mode = "All"
         query = ""
         collapsed.removeAll()
+        guard !route.isEmpty else { revealError = true; return nil }
         var node = tree
         for id in route.dropFirst() {
             expanded.insert(node.id)
             let children = await load(node)
             guard !Task.isCancelled else { return nil }
-            guard let child = children.first(where: { $0.id == id }) else { revealError = true; return nil }
+            guard let child = children.first(where: { $0.id == id }) else {
+                // A focused search can find an item created after this branch was loaded.
+                // Rebuild once, including the fixed home and hidden rows, before giving up.
+                if retriedReveal != revealNonce {
+                    retriedReveal = revealNonce
+                    checkVersion = UUID()
+                } else { revealError = true }
+                return nil
+            }
             node = child
         }
+        guard node.key == path, let url = node.url else { revealError = true; return nil }
+        let type = await Task.detached { BackupTreeNode.itemType(url) }.value
+        guard !Task.isCancelled else { return nil }
+        guard type != nil, type != S_IFSOCK else { revealError = true; return nil }
         return node.id
-    }
-
-    private func highlight(of node: BackupTreeNode) -> RowHighlight? {
-        guard let selected = selectedExclusion else { return nil }
-        if let children = node.fixedChildren {
-            return children.contains { highlight(of: $0) != nil } ? .contains : nil
-        }
-        guard let key = node.key else { return nil }
-        return RowHighlight.of(key: key, skipped: activeMatches.skipped[selected], holders: activeMatches.holders[selected])
     }
 
     private func refreshSettings() {
         let current = CoverageSettings()
         guard settings != current else { return }
         cancelCount()
-        selectedExclusion = nil
+        highlight(nil)
         tree = nil
         settings = current
         checkRequest = nil
@@ -789,6 +916,9 @@ struct CoverageView: View {
     }
 
     private func cancelCount() {
+        scanCancelled = scanning
+        focusTask?.cancel()
+        focusTask = nil
         countTask?.cancel()
         countTask = nil
     }
@@ -796,6 +926,8 @@ struct CoverageView: View {
     private func count() {
         refreshSettings()
         guard let settings, rules.problem == nil, !settings.roots.isEmpty, countTask == nil else { return }
+        let recount = countEntry != nil || revealError || scanCancelled
+        scanCancelled = false
         countTask = Task { [rules] in
             let worker = Task.detached(priority: .utility) { ExclusionCounter.count(rules: rules, roots: settings.roots) }
             let result = await withTaskCancellationHandler { await worker.value } onCancel: { worker.cancel() }
@@ -805,7 +937,13 @@ struct CoverageView: View {
             ExclusionCounter.Cache.shared.store(result, for: settings)
             countEntry = ExclusionCounter.Cache.shared.lookup(settings)
             groups = result.applying(to: rules.groups)
-            selectMatches(keepingCurrent: true)
+            if recount {
+                tree = nil
+                checkVersion = UUID()
+                highlight(selectedExclusion)
+            } else {
+                selectMatches(keepingCurrent: true)
+            }
         }
     }
 
@@ -868,7 +1006,7 @@ private struct CoveragePill: ButtonStyle {
         configuration.label
             .font(.callout.weight(.medium)).monospacedDigit()
             .padding(.horizontal, 8).padding(.vertical, 4)
-            .foregroundStyle(active ? Color.white : Color.primary)
+            .foregroundStyle(active ? Color.white : Color(nsColor: .labelColor))
             .background(active ? Color.accentColor : Color.secondary.opacity(0.12), in: Capsule())
             .contentShape(Capsule())
             .opacity(isEnabled ? (configuration.isPressed ? 0.65 : 1) : 0.45)
@@ -1097,7 +1235,10 @@ struct ExcludeRules: Sendable {
 
     /// Why the backup skips this item, or nil if it does not.
     func reason(for url: URL, isDirectory: Bool = true) -> String? {
-        let path = url.path(percentEncoded: false)
+        reason(forPath: url.path(percentEncoded: false), isDirectory: isDirectory)
+    }
+
+    func reason(forPath path: String, isDirectory: Bool) -> String? {
         if isDirectory, Self.hasCacheTag(path) { return Self.cacheReason }
         // The last rule that matches decides, the same rule the Exclusions section counts and
         // highlights by (see decidingRule).
@@ -1263,11 +1404,15 @@ struct ExcludeRules: Sendable {
         return matchesFrom(pattern, i + 1, path, j + 1)
     }
 
+    @inline(__always) static func hasWildcard(_ pattern: String) -> Bool {
+        pattern.utf8.contains { $0 == 42 || $0 == 63 || $0 == 91 || $0 == 92 || $0 == 93 }
+    }
+
     /// One path component against one pattern component, the way restic compares them: a name with
     /// no wildcard character is compared byte for byte, anything else goes through Go's
     /// `filepath.Match` (see GoPathMatch).
     @inline(__always) static func part(_ pattern: String, matches name: String) -> Bool {
-        if !pattern.utf8.contains(where: { $0 == 42 || $0 == 63 || $0 == 91 || $0 == 92 || $0 == 93 }) {
+        if !hasWildcard(pattern) {
             return pattern.utf8.elementsEqual(name.utf8)
         }
         return GoPathMatch.matches(pattern, name)
@@ -1296,10 +1441,7 @@ private struct ExclusionsSection: View {
     let cancel: () -> Void
 
     private var visible: [ExclusionGroup] {
-        groups.filter { group in
-            group.matchesSearch(query) && (showUnused || !query.isEmpty || group.partial || group.matches != 0
-                || group.id == selected || !group.invalidPatterns.isEmpty)
-        }
+        groups.filter { $0.isVisible(query: query, showUnused: showUnused, selected: selected) }
     }
 
     var body: some View {
@@ -1367,6 +1509,7 @@ private struct ExclusionsSection: View {
                 }
             }
         }
+        .background(.bar)
     }
 
     @ViewBuilder private var notices: some View {
@@ -1429,14 +1572,12 @@ private struct ExclusionsSection: View {
                     Text("\(group.patterns.count) pattern\(group.patterns.count == 1 ? "" : "s")")
                         .font(.callout).foregroundStyle(.secondary).frame(minHeight: 24)
                 }.frame(maxWidth: .infinity, alignment: .leading)
-                let emptyConfirmed = entry != nil && group.matches == 0 && !group.partial
                 Button { selected = active ? nil : group.id } label: {
-                    Label(active ? "Highlighting" : "Highlight", systemImage: "scope")
+                    Label(active ? (group.matches == 0 ? "Selected" : "Highlighting") : "Highlight", systemImage: "scope")
                 }
                 .buttonStyle(CoveragePill(active: active)).fixedSize()
-                .disabled((!available || emptyConfirmed) && !active)
-                .help(emptyConfirmed ? "No matching files or folders found on disk"
-                      : (active ? "Clear highlight" : "Highlight matches and reveal the first one."))
+                .disabled(!available && !active)
+                .help(active ? "Clear highlight" : "Highlight matches and reveal the first one.")
             }
         }
         .padding(10)

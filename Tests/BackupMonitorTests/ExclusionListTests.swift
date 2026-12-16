@@ -371,6 +371,168 @@ import Testing
         #expect(result.skipped[0] == [expected])
     }
 
+    @Test func recursivePrefixesSurviveAnExhaustedHomeWalk() throws {
+        let root = try temporaryRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let fm = FileManager.default
+        for i in 0..<70 { try Data().write(to: root.appending(path: "sibling-\(i)")) }
+        let deep = ".tools/workspace/a/b/c/d/foo"
+        let cache = "Library/Application Support/Example/Data/Caches"
+        for path in [deep, cache, "Library/Caches", ".tools/downloads/content", "other/foo"] {
+            try fm.createDirectory(at: root.appending(path: path), withIntermediateDirectories: true)
+        }
+        let rules = ExcludeRules(text: """
+            # Skipped: tool state
+            $HOME/.tools/work*/**/foo
+
+            # Skipped: caches
+            $HOME/Library/**/Caches
+            $HOME/Library/Application Support/**/Caches
+
+            # Skipped: downloads
+            $HOME/.tools/downloads/**
+            """, home: root.path)
+        func key(_ name: String) -> String { ExcludeRules.highlightKey(root.appending(path: name).path) }
+        let limited = ExclusionCounter.count(rules: rules, roots: [root], limit: 10)
+        #expect(limited.truncated)
+        #expect(limited.skipped[1]?.contains(key("Library/Caches")) == true)
+        #expect(limited.skipped[2] == [key(".tools/downloads")])
+        let tools = ExclusionCounter.focusedMatches(rules: rules, roots: [root], groupID: 0, limit: 10)
+        #expect(!tools.truncated)
+        #expect(tools.skipped == [0: [key(deep)]])
+        let caches = ExclusionCounter.focusedMatches(rules: rules, roots: [root], groupID: 1, limit: 10)
+        #expect(!caches.truncated)
+        #expect(caches.skipped == [1: [key(cache), key("Library/Caches")]])
+        #expect(ExclusionCounter.count(rules: rules, roots: [root]).counts == [0: 1, 1: 2, 2: 1])
+        let nested = root.appending(path: "Library/Application Support")
+        #expect(ExclusionCounter.focusedMatches(rules: rules, roots: [nested], groupID: 1).skipped == [1: [key(cache)]])
+        #expect(ExclusionCounter.focusedMatches(rules: rules, roots: [nested], groupID: 0).obstacles == [.outsideRoots])
+    }
+
+    @Test func wholeHomeFocusTakesTurnsGoingDeepAndRespectsExceptions() throws {
+        let root = try temporaryRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let fm = FileManager.default
+        for i in 0..<12 {
+            try fm.createDirectory(at: root.appending(path: "busy/project-\(i)/a/b/c"), withIntermediateDirectories: true)
+        }
+        let target = root.appending(path: "work/a/b/c/d/node_modules")
+        for url in [target, root.appending(path: "apps/node_modules"), root.appending(path: "work/vendor/node_modules")] {
+            try fm.createDirectory(at: url, withIntermediateDirectories: true)
+        }
+        let rules = ExcludeRules(text: """
+            $HOME/**/node_modules
+            !$HOME/apps
+
+            $HOME/work/vendor
+            """, home: root.path)
+        let count = ExclusionCounter.count(rules: rules, roots: [root], limit: 32)
+        #expect(count.truncated && count.skipped[0] == nil)
+        let result = ExclusionCounter.focusedMatches(rules: rules, roots: [root], groupID: 0, limit: 32)
+        #expect(result.skipped == [0: [ExcludeRules.highlightKey(target.path)]])
+        #expect(result.partialGroups == [0])
+    }
+
+    @Test func focusedSearchExplainsPrunedAndOverriddenRules() throws {
+        let root = try temporaryRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let fm = FileManager.default
+        for folder in ["Library/Containers/app/Caches", "tagged/child", "keep", "later"] {
+            try fm.createDirectory(at: root.appending(path: folder), withIntermediateDirectories: true)
+        }
+        try Data("Signature: 8a477f597d28d172789f06886806bc55".utf8).write(to: root.appending(path: "tagged/CACHEDIR.TAG"))
+        try fm.createSymbolicLink(at: root.appending(path: "link"), withDestinationURL: root.appending(path: "tagged"))
+        let rules = ExcludeRules(text: """
+            # Skipped: sandboxes
+            $HOME/Library/Containers
+
+            # Skipped: inside
+            $HOME/Library/Containers/**/Caches
+
+            # Skipped: tagged contents
+            $HOME/tagged/child
+
+            # Skipped: exception
+            $HOME/keep
+            !$HOME/keep
+
+            # Skipped: first
+            $HOME/later
+
+            # Skipped: second
+            $HOME/later
+
+            # Skipped: linked contents
+            $HOME/link/**/child
+            """, home: root.path)
+        let groups = rules.groups
+        let cases: [(Int, ExclusionCounter.Obstacle, String)] = [
+            (1, .excludedBy(0), "Already skipped by “Sandboxes”"),
+            (2, .cacheTag, "CACHEDIR.TAG"), (3, .negated, "later ! rule"),
+            (4, .excludedBy(5), "Already skipped by “Second”"), (6, .symlink, "symbolic links")
+        ]
+        for (id, obstacle, detail) in cases {
+            let result = ExclusionCounter.focusedMatches(rules: rules, roots: [root], groupID: id)
+            #expect(result.skipped.isEmpty)
+            #expect(result.obstacles == [obstacle])
+            #expect(result.emptyMessage(for: groups[id], groups: groups).contains(detail))
+        }
+    }
+
+    @Test func missingBlockedAndLimitedSearchesHaveDistinctFeedback() throws {
+        let root = try temporaryRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let folder = root.appending(path: "folder")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let rules = ExcludeRules(text: "# Skipped: reports\n$HOME/folder/**/report", home: root.path)
+        let group = try #require(rules.groups.first)
+        func search(_ limit: Int) -> ExclusionCounter.Result {
+            ExclusionCounter.focusedMatches(rules: rules, roots: [root], groupID: 0, limit: limit)
+        }
+        #expect(search(10).emptyMessage(for: group, groups: rules.groups).contains("on disk for “Reports”"))
+        try Data().write(to: folder.appending(path: "report"))
+        #expect(search(0).emptyMessage(for: group, groups: rules.groups).contains("Scan limit reached"))
+        #expect(search(10).counts == [0: 1])
+        try #require(chmod(folder.path, 0o000) == 0)
+        defer { chmod(folder.path, 0o700) }
+        let blocked = search(10)
+        #expect(blocked.unreadableCount == 1)
+        #expect(blocked.emptyMessage(for: group, groups: rules.groups).contains("couldn’t be read"))
+    }
+
+    @Test func focusedSearchUsesAllRulesToDecideEachHit() throws {
+        let root = try temporaryRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let fm = FileManager.default
+        let text = (0..<19).map { block in
+            let lines = (0..<5).map { "$HOME/Library/**/item-\(block)-\($0)" }
+            return (["# Skipped: block \(block)"] + lines).joined(separator: "\n")
+        }.joined(separator: "\n\n")
+        let rules = ExcludeRules(text: text + "\n!$HOME/Library/keep\n$HOME/Library/skip", home: root.path)
+        let target = "Library/a/b/c/item-7-2"
+        for folder in [target, "Library/a/b/c/item-8-1", "Library/keep/item-7-2", "Library/skip/item-7-2"] {
+            try fm.createDirectory(at: root.appending(path: folder), withIntermediateDirectories: true)
+        }
+        let focused = ExclusionCounter.focusedMatches(rules: rules, roots: [root], groupID: 7)
+        #expect(focused.skipped == [7: [ExcludeRules.highlightKey(root.appending(path: target).path)]])
+        #expect(focused.obstacles == [.negated])
+        #expect(ExclusionCounter.count(rules: rules, roots: [root]).counts == [7: 1, 8: 1, 18: 1])
+    }
+
+    @Test func zeroMatchCardStaysVisibleOnlyWhileSelectedOrRequested() throws {
+        let rules = ExcludeRules(text: "# Skipped: reports\n$HOME/missing", home: "/fixture")
+        var card = try #require(rules.groups.first)
+        #expect(card.isVisible(query: "", showUnused: false, selected: nil))
+        card.matches = 0
+        #expect(card.isVisible(query: "", showUnused: false, selected: 0))
+        #expect(!card.isVisible(query: "", showUnused: false, selected: nil))
+        #expect(!card.isVisible(query: "", showUnused: false, selected: 1))
+        #expect(card.isVisible(query: "reports", showUnused: false, selected: nil))
+        #expect(card.isVisible(query: "", showUnused: true, selected: nil))
+        card.partial = true
+        #expect(card.isVisible(query: "", showUnused: false, selected: nil))
+    }
+
     @Test func mergingLoadedMatchesSupplementsTruncatedResultsWithoutDuplicates() {
         var base = ExclusionCounter.Result()
         base.record("/fixture/a/x", group: 0, pathLimit: 100)

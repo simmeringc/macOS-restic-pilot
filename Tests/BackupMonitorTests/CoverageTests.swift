@@ -498,6 +498,99 @@ import Testing
         #expect(result.holders[group.id]?.contains(parent) == true)
     }
 
+    @Test func recursiveMatchesRevealThroughLibraryAndVirtualHiddenRows() throws {
+        let fixture = try Fixture()
+        defer { fixture.remove() }
+        let home = fixture.home
+        let destinations = [".config/work/a/b/c/Caches", "Library/Support/a/b/c/Caches"]
+        for path in destinations {
+            try FileManager.default.createDirectory(at: home.appending(path: path), withIntermediateDirectories: true)
+        }
+        let rules = ExcludeRules(text: "$HOME/.config/**/Caches\n$HOME/Library/Support/**/Caches", home: home.path)
+        let tree = BackupTreeNode.build(configured: ["."], snapshotPaths: nil, home: home, mirror: nil,
+                                        reserved: [], rules: rules)
+        let result = ExclusionCounter.focusedMatches(rules: rules, roots: [home], groupID: 0)
+        let skipped = try #require(result.skipped[0])
+        #expect(skipped.count == 2)
+        for path in skipped {
+            let route = ExclusionMatches([path]).route(home: home)
+            var loaded: [String: [BackupTreeNode]] = [:]
+            var node = tree
+            for step in route.dropFirst() {
+                #expect(node.highlight(skipped: skipped, holders: result.holders[0]) == .contains)
+                let children = BackupTreeNode.loadChildren(of: node)
+                loaded[node.id] = children
+                node = try #require(children.first { $0.id == step })
+            }
+            #expect(node.key == path)
+            #expect(node.highlight(skipped: skipped, holders: result.holders[0]) == .skipped)
+            let collapsed = CoverageRowItem.rows(tree: tree, loaded: loaded, expanded: ["home"], mode: "All", query: "")
+            #expect(!collapsed.contains { $0.id == node.id })
+            let rows = CoverageRowItem.rows(tree: tree, loaded: loaded, expanded: Set(route.dropLast()), mode: "All", query: "")
+            #expect(rows.contains { $0.id == node.id && $0.node.key == path })
+        }
+    }
+
+    @Test func explicitMetadataFilesAreReachableAndActualSocketsAreOmitted() throws {
+        let fixture = try Fixture()
+        defer { fixture.remove() }
+        let home = fixture.home
+        try Data().write(to: home.appending(path: "data/.localized"))
+        let rules = ExcludeRules(text: "$HOME/.DS_Store\n$HOME/data/.localized\n\n$HOME/**/*.sock", home: home.path)
+        let tree = BackupTreeNode.build(configured: ["."], snapshotPaths: nil, home: home, mirror: nil,
+                                        reserved: [], rules: rules)
+        let hidden = try child(tree, "Hidden files and folders")
+        #expect(try child(hidden, ".DS_Store").exclusionRule == 0)
+        #expect(hidden.fixedChildren?.contains { $0.name == ".app.sock" } == false)
+        let parent = try child(tree, "data")
+        let loaded = [parent.id: BackupTreeNode.loadChildren(of: parent)]
+        let counted = ExclusionCounter.count(rules: rules, roots: [home])
+        #expect(counted.counts == [0: 2])
+        #expect(rules.groups[0].loadedMatches(tree: tree, loaded: loaded).skipped == counted.skipped)
+        let sockets = ExclusionCounter.focusedMatches(rules: rules, roots: [home], groupID: 1)
+        #expect(sockets.skipped.isEmpty && sockets.obstacles == [.socket])
+    }
+
+    @Test func diskSpellingDecidesButEquivalentRowIDsStillNavigate() throws {
+        let fixture = try Fixture()
+        defer { fixture.remove() }
+        let home = fixture.home
+        let composed = "caf\u{e9}"
+        let decomposed = "cafe\u{301}"
+        // Use a POSIX name so URL construction cannot change the bytes before creation.
+        let path = home.path + "/" + composed
+        try #require(mkdir(path, 0o700) == 0)
+        let actual = try #require(FileManager.default.contentsOfDirectory(atPath: home.path).first { $0 == composed })
+        let other = actual.utf8.elementsEqual(composed.utf8) ? decomposed : composed
+        let rules = ExcludeRules(text: "$HOME/\(actual)\n\n$HOME/\(other)", home: home.path)
+        let tree = BackupTreeNode.build(configured: ["."], snapshotPaths: nil, home: home, mirror: nil,
+                                        reserved: [], rules: rules)
+        let row = try child(tree, actual)
+        #expect(row.exclusionRule == 0)
+        let result = ExclusionCounter.count(rules: rules, roots: [home])
+        #expect(result.counts == [0: 1])
+        #expect(row.highlight(skipped: result.skipped[0], holders: result.holders[0]) == .skipped)
+        let alternate = ExcludeRules.highlightKey(home.path + "/" + other)
+        #expect(ExclusionMatches([alternate]).route(home: home).last == row.id)
+        let mismatch = ExclusionCounter.focusedMatches(rules: rules, roots: [home], groupID: 1)
+        #expect(mismatch.skipped.isEmpty)
+        #expect(mismatch.obstacles == [.spelling])
+    }
+
+    @Test func wholeHomeExclusionCanTargetTheHomeRow() throws {
+        let fixture = try Fixture()
+        defer { fixture.remove() }
+        let rules = ExcludeRules(text: "$HOME/**", home: fixture.home.path)
+        let tree = BackupTreeNode.build(configured: ["."], snapshotPaths: nil, home: fixture.home,
+                                        mirror: nil, reserved: [], rules: rules)
+        let result = ExclusionCounter.count(rules: rules, roots: [fixture.home])
+        let skipped = try #require(result.skipped[0])
+        #expect(ExclusionMatches(skipped).route(home: fixture.home) == ["home"])
+        #expect(tree.key == skipped.first)
+        #expect(rules.groups[0].loadedMatches(tree: tree, loaded: [:]).skipped == result.skipped)
+        #expect(tree.highlight(skipped: skipped, holders: nil) == .skipped)
+    }
+
     @Test func includedAndVerifiedFiltersKeepOnlyMatchesAndTheirAncestors() {
         let tree = BackupTreeNode(id: "home", name: "Home", coverage: .home, fixedChildren: [
             .init(id: "parent", name: "Parent", coverage: .partial),

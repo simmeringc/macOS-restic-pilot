@@ -15,6 +15,11 @@ struct ExclusionGroup: Identifiable, Sendable {
     /// Patterns restic cannot read (it refuses to run with them).
     var invalidPatterns: [String] = []
 
+    func isVisible(query: String, showUnused: Bool, selected: Int?) -> Bool {
+        matchesSearch(query) && (showUnused || !query.isEmpty || partial || matches != 0
+            || id == selected || !invalidPatterns.isEmpty)
+    }
+
     func matchesSearch(_ query: String) -> Bool {
         let term = query.trimmingCharacters(in: .whitespacesAndNewlines)
         return term.isEmpty || reason.localizedCaseInsensitiveContains(term)
@@ -125,7 +130,13 @@ struct CoverageSettings: Hashable, Sendable {
 
 /// Count skipped items without descending into excluded folders. Only a user action starts a walk.
 enum ExclusionCounter {
+    enum Obstacle: Hashable, Sendable {
+        case excludedBy(Int), cacheTag, negated, socket, symlink, spelling, outsideRoots
+    }
+
     struct Result: Sendable {
+        /// Evidence for the selected block only. Never infer a match inside a pruned folder.
+        var obstacles: Set<Obstacle> = []
         var counts: [Int: Int] = [:]
         var truncated = false
         var unreadablePaths: Set<String> = []
@@ -187,159 +198,182 @@ enum ExclusionCounter {
 
     static let pathLimit = 20_000
 
-    /// Resolve bounded anchored patterns (starting with `/` and containing no `**`) directly on
-    /// disk without walking unrelated folders. Fast (< 5ms) and immune to walk truncation.
-    static func anchoredMatches(rules: ExcludeRules, roots: [URL], groupID: Int? = nil, pathLimit: Int = pathLimit) -> Result {
-        var result = Result()
-        var recorded = Set<String>()
-        resolveAnchored(rules: rules, prepared: rules.preparedRules(), roots: roots,
-                        onlyGroup: groupID, into: &result, recorded: &recorded, pathLimit: pathLimit)
-        return result
+    static func count(rules: ExcludeRules, roots: [URL], limit: Int = 400_000, pathLimit: Int = pathLimit) -> Result {
+        var scan = Scan(prepared: rules.preparedRules(), group: nil, limit: limit, pathLimit: pathLimit)
+        return scan.run(roots)
     }
 
-    private static func resolveAnchored(rules: ExcludeRules, prepared: [PreparedRule], roots: [URL],
-                                        onlyGroup: Int?, into result: inout Result,
-                                        recorded: inout Set<String>, pathLimit: Int) {
-        let rootList = roots.map { ExcludeRules.split(ExcludeRules.highlightKey($0.path(percentEncoded: false))) }
-        for (ruleIndex, rule) in prepared.enumerated() {
-            if Task.isCancelled { return }
-            guard !rule.negated, let group = rule.group, onlyGroup == nil || group == onlyGroup,
-                  rule.parts.first == "/", !rule.parts.contains("**") else { continue }
-            for rootParts in rootList {
-                guard rule.parts.count >= rootParts.count,
-                      ExcludeRules.match(Array(rule.parts.prefix(rootParts.count)), rootParts) else { continue }
-                let rootPath = rootParts.count == 1 ? "/" : "/" + rootParts.dropFirst().joined(separator: "/")
-                // If an ancestor at or above root is already excluded by another rule or CACHEDIR.TAG, skip.
-                if rule.parts.count > rootParts.count {
-                    if ExcludeRules.hasCacheTag(rootPath) || rules.decidingRule(prepared: prepared, pathParts: rootParts) != nil {
-                        continue
+    /// Supplement the cached count without replacing it. A click gets a separate, cancellable
+    /// budget for its prefixes, even if the home walk already exhausted its budget.
+    static func focusedMatches(rules: ExcludeRules, roots: [URL], groupID: Int, limit: Int = 100_000,
+                               onFirst: (@Sendable (Result) -> Void)? = nil) -> Result {
+        var scan = Scan(prepared: rules.preparedRules(), group: groupID, limit: limit, pathLimit: pathLimit, onFirst: onFirst)
+        return scan.run(roots)
+    }
+
+    private struct Scan {
+        let prepared: [PreparedRule]
+        let group: Int?
+        let limit: Int
+        let pathLimit: Int
+        var onFirst: (@Sendable (Result) -> Void)?
+        var result = Result()
+        var recorded = Set<String>()
+        var seeds = Set<String>()
+        var visited = Set<String>()
+        var seen = 0
+
+        mutating func run(_ roots: [URL]) -> Result {
+            var inScope = false
+            var broad = Set<String>()
+            for root in roots {
+                let path = ExcludeRules.highlightKey(root.path(percentEncoded: false))
+                let parts = ExcludeRules.split(path)
+                let applicable = prepared.filter { rule in
+                    guard !rule.negated, group == nil || rule.group == group else { return false }
+                    return zip(rule.prefix, parts).allSatisfy { ExcludeRules.part($0, matches: $1) }
+                }
+                if group != nil && applicable.isEmpty { continue }
+                inScope = true
+                guard inspect(path, parts: parts, root: true, prefix: true) else { continue }
+                if group == nil { broad.insert(path) }
+                for rule in applicable {
+                    if Task.isCancelled { return result }
+                    let recursive = rule.prefix.count < rule.parts.count
+                    if rule.prefix.count <= parts.count {
+                        if recursive { broad.insert(path) }
+                    } else {
+                        expand(path, parts: parts, remaining: rule.prefix.dropFirst(parts.count), recursive: recursive)
                     }
                 }
-                expandAnchored(path: rootPath, pathParts: rootParts, remaining: rule.parts[rootParts.count...],
-                               ruleIndex: ruleIndex, group: group, rules: rules, prepared: prepared,
-                               into: &result, recorded: &recorded, pathLimit: pathLimit)
             }
-        }
-    }
-
-    private static func expandAnchored(path: String, pathParts: [String], remaining: ArraySlice<String>,
-                                       ruleIndex: Int, group: Int, rules: ExcludeRules, prepared: [PreparedRule],
-                                       into result: inout Result, recorded: inout Set<String>, pathLimit: Int) {
-        if Task.isCancelled { return }
-        guard let part = remaining.first else {
-            var info = stat()
-            guard lstat(path, &info) == 0 else { return }
-            let kind = info.st_mode & S_IFMT
-            guard kind != S_IFSOCK else { return }
-            let isDir = kind == S_IFDIR
-            if isDir, ExcludeRules.hasCacheTag(path) { return }
-            guard rules.decidingRule(prepared: prepared, pathParts: pathParts) == ruleIndex else { return }
-            let key = ExcludeRules.highlightKey(path)
-            if recorded.insert(key).inserted {
-                result.record(key, group: group, pathLimit: pathLimit)
-            }
-            return
-        }
-        let rest = remaining.dropFirst()
-        let hasWildcard = part.utf8.contains { $0 == 42 || $0 == 63 || $0 == 91 || $0 == 92 || $0 == 93 }
-        let candidates: [String]
-        if !hasWildcard {
-            let childPath = (path == "/" ? "" : path) + "/" + part
-            var info = stat()
-            guard lstat(childPath, &info) == 0 else { return }
-            // Match exact on-disk casing on case-insensitive APFS to stay faithful to restic.
-            let actualName = (try? URL(filePath: childPath).resourceValues(forKeys: [.nameKey]).name) ?? part
-            guard ExcludeRules.part(part, matches: actualName) else { return }
-            candidates = [actualName]
-        } else {
-            guard let names = try? FileManager.default.contentsOfDirectory(atPath: path) else { return }
-            candidates = names.filter { ExcludeRules.part(part, matches: $0) }
-        }
-        for name in candidates {
-            if Task.isCancelled { return }
-            let childPath = (path == "/" ? "" : path) + "/" + name
-            let childParts = pathParts + [name]
-            if !rest.isEmpty {
-                var info = stat()
-                guard lstat(childPath, &info) == 0, (info.st_mode & S_IFMT) == S_IFDIR else { continue }
-                // restic does not descend into excluded or cache-tagged directories.
-                if ExcludeRules.hasCacheTag(childPath) || rules.decidingRule(prepared: prepared, pathParts: childParts) != nil {
-                    continue
+            if group != nil && !inScope { result.obstacles.insert(.outsideRoots) }
+            // Share a single visit across overlapping ** prefixes and the ordinary home walk.
+            let starts = seeds.sorted() + broad.sorted()
+            if group == nil {
+                var queue = starts
+                var head = 0
+                while head < queue.count && !stopped {
+                    let children = children(of: queue[head])
+                    head += 1
+                    queue.append(contentsOf: children)
+                }
+            } else {
+                // For whole-home globs, take turns going deep in each top-level folder.
+                // Replaying the global breadth-first order would miss the very same paths.
+                var branches = starts.flatMap { children(of: $0) }.map { [$0] }
+                while !branches.isEmpty && !stopped {
+                    for index in branches.indices {
+                        guard !stopped, let next = branches[index].popLast() else { break }
+                        branches[index].append(contentsOf: children(of: next))
+                    }
+                    branches.removeAll(where: \.isEmpty)
                 }
             }
-            expandAnchored(path: childPath, pathParts: childParts, remaining: rest,
-                           ruleIndex: ruleIndex, group: group, rules: rules, prepared: prepared,
-                           into: &result, recorded: &recorded, pathLimit: pathLimit)
-        }
-    }
-
-    static func count(rules: ExcludeRules, roots: [URL], limit: Int = 400_000, pathLimit: Int = pathLimit) -> Result {
-        var result = Result()
-        let prepared = rules.preparedRules()
-        var recorded = Set<String>()
-        var seen = 0
-        var unreadable = Set<String>()
-
-        // Pass 1: resolve bounded anchored patterns directly so they are never starved by walk limits.
-        resolveAnchored(rules: rules, prepared: prepared, roots: roots,
-                        onlyGroup: nil, into: &result, recorded: &recorded, pathLimit: pathLimit)
-
-        func skipped(_ key: String, directory: Bool) -> Bool {
-            if directory, ExcludeRules.hasCacheTag(key) { return true }
-            guard let index = rules.decidingRule(prepared: prepared, pathParts: ExcludeRules.split(key)),
-                  let group = prepared[index].group else { return false }
-            if recorded.insert(key).inserted {
-                result.record(key, group: group, pathLimit: pathLimit)
+            if result.truncated || !result.unreadablePaths.isEmpty || Task.isCancelled {
+                if let group { result.partialGroups.insert(group) }
+                else { result.partialGroups.formUnion(prepared.compactMap(\.group)) }
             }
+            return result
+        }
+
+        private var stopped: Bool { Task.isCancelled || result.truncated }
+
+        private mutating func visitEntry() -> Bool {
+            guard !stopped else { return false }
+            guard seen < limit else { result.truncated = true; return false }
+            seen += 1
             return true
         }
 
-        // Pass 2: breadth-first walk so every top-level folder is visited before any deep tree
-        // can consume the scan budget.
-        var queue: [String] = []
-        var head = 0
-        for root in roots {
-            if Task.isCancelled { break }
-            let key = ExcludeRules.highlightKey(root.path(percentEncoded: false))
-            if skipped(key, directory: true) { continue }
-            queue.append(key)
-        }
-
-        bfs: while head < queue.count {
-            if Task.isCancelled { break }
-            let dirPath = queue[head]
-            head += 1
+        /// Resolve literals without listing their siblings. Only recurse through real, included
+        /// directories. In particular, a trailing ** can already match the prefix itself.
+        private mutating func expand(_ path: String, parts: [String], remaining: ArraySlice<String>, recursive: Bool) {
+            guard !Task.isCancelled, let part = remaining.first else { return }
+            let prefix = path == "/" ? "/" : path + "/"
             let names: [String]
-            do {
-                names = try FileManager.default.contentsOfDirectory(atPath: dirPath)
-            } catch {
-                unreadable.insert(dirPath)
-                continue
-            }
-            let prefix = dirPath == "/" ? "/" : dirPath + "/"
-            for name in names {
-                if Task.isCancelled { break bfs }
-                seen += 1
-                if seen > limit { result.truncated = true; break bfs }
-                let childPath = prefix + name
+            let wildcard = ExcludeRules.hasWildcard(part)
+            if wildcard {
+                guard !stopped, let entries = entries(path) else { return }
+                names = entries
+            } else {
+                let child = prefix + part
                 var info = stat()
-                guard lstat(childPath, &info) == 0 else {
-                    unreadable.insert(childPath)
-                    continue
+                guard lstat(child, &info) == 0 else {
+                    if errno != ENOENT && errno != ENOTDIR { result.unreadablePaths.insert(child) }
+                    return
                 }
-                let kind = info.st_mode & S_IFMT
-                if kind == S_IFSOCK { continue }
-                let directory = kind == S_IFDIR
-                if skipped(childPath, directory: directory) { continue }
-                if directory { queue.append(childPath) }
+                // APFS lookup may succeed with different case or Unicode bytes. The filter
+                // compares the name as stored, even when Swift String equality would succeed.
+                let actual = (try? URL(filePath: child).resourceValues(forKeys: [.nameKey]).name) ?? part
+                guard ExcludeRules.part(part, matches: actual) else {
+                    if group != nil { result.obstacles.insert(.spelling) }
+                    return
+                }
+                names = [actual]
+            }
+            for name in names {
+                if Task.isCancelled { return }
+                if wildcard {
+                    guard visitEntry() else { return }
+                    guard ExcludeRules.part(part, matches: name) else { continue }
+                }
+                let child = prefix + name
+                let childParts = parts + [name]
+                guard inspect(child, parts: childParts, prefix: true) else { continue }
+                if remaining.count > 1 {
+                    expand(child, parts: childParts, remaining: remaining.dropFirst(), recursive: recursive)
+                } else if recursive {
+                    seeds.insert(child)
+                }
             }
         }
 
-        result.unreadablePaths = unreadable
-        if result.truncated || !unreadable.isEmpty || Task.isCancelled {
-            result.partialGroups.formUnion(rules.groups.map(\.id))
+        private mutating func entries(_ path: String) -> [String]? {
+            do { return try FileManager.default.contentsOfDirectory(atPath: path) }
+            catch { result.unreadablePaths.insert(path); return nil }
         }
-        return result
+
+        private mutating func children(of path: String) -> [String] {
+            guard !stopped, visited.insert(path).inserted, let names = entries(path) else { return [] }
+            let parts = ExcludeRules.split(path)
+            let prefix = path == "/" ? "/" : path + "/"
+            var folders: [String] = []
+            for name in names {
+                guard visitEntry() else { break }
+                let child = prefix + name
+                if inspect(child, parts: parts + [name]) { folders.append(child) }
+            }
+            return folders
+        }
+
+        /// Returns whether the walk may descend. Keep the winning negation for diagnostics
+        /// and record only the first excluded item on each branch, once across both passes.
+        private mutating func inspect(_ path: String, parts: [String], root: Bool = false, prefix: Bool = false) -> Bool {
+            var info = stat()
+            guard lstat(path, &info) == 0 else { result.unreadablePaths.insert(path); return false }
+            let kind = info.st_mode & S_IFMT
+            let directory = kind == S_IFDIR
+            let tagged = directory && ExcludeRules.hasCacheTag(path)
+            let winner = prepared.last { $0.matches(parts, includedParent: !root) }
+            if let group, prefix || tagged || kind == S_IFSOCK || winner != nil {
+                let matched = prepared.contains { $0.group == group && $0.matches(parts, includedParent: !root) }
+                if prefix || matched {
+                    if kind == S_IFSOCK { result.obstacles.insert(.socket) }
+                    else if tagged { result.obstacles.insert(.cacheTag) }
+                    else if let other = winner?.group, other != group { result.obstacles.insert(.excludedBy(other)) }
+                    else if winner?.negated == true && matched { result.obstacles.insert(.negated) }
+                    else if kind == S_IFLNK && prefix { result.obstacles.insert(.symlink) }
+                }
+            }
+            guard kind != S_IFSOCK, !tagged else { return false }
+            guard let decision = winner?.group else { return directory }
+            if (group == nil || decision == group), recorded.insert(path).inserted {
+                result.record(path, group: decision, pathLimit: pathLimit)
+                if recorded.count == 1 { onFirst?(result) }
+            }
+            return false
+        }
     }
 }
 
@@ -373,11 +407,25 @@ struct PreparedRule: Sendable {
     let parts: [String]
     let negated: Bool
     let group: Int?
+    // Only the portion before ** has a fixed depth. An unanchored pattern has no prefix.
+    let prefix: ArraySlice<String>
+    private let literalLeaf: String?
 
     init(rule: ExcludeRules.Rule, group: Int?) {
         parts = ExcludeRules.canonicalParts(rule.parts)
         negated = rule.negated
         self.group = group
+        prefix = parts.first == "/" ? parts.prefix(while: { $0 != "**" }) : parts.prefix(0)
+        // Multiple ** components have a depth-dependent expansion bound.
+        literalLeaf = parts.count(where: { $0 == "**" }) > 1 ? nil
+            : parts.last.flatMap { ExcludeRules.hasWildcard($0) ? nil : $0 }
+    }
+
+    /// An exclusion matching only an already-included ancestor was superseded by an
+    /// exception that still applies. Only a new match can exclude this child.
+    func matches(_ path: [String], includedParent: Bool) -> Bool {
+        if includedParent, !negated, let literalLeaf, literalLeaf != path.last { return false }
+        return ExcludeRules.match(parts, path)
     }
 }
 
