@@ -15,6 +15,7 @@
 #                                       finishing, an app saving); everything that still exists was saved
 #   WARN  snapshot <id>  ...  "<n> files unreadable: <first reason>"   saved, but some files were skipped
 #   FAIL  exit <code>  no snapshot  "<error>"
+#   INFO  unlock  removed <n> stale lock(s)
 #   OK    forget+prune  removed <n> snapshots  <s>s
 #   OK    repository size <bytes> bytes      once a day, after cleanup
 #   OK    check 5%  <s>s
@@ -51,14 +52,18 @@ header() { print -r -- "===== $(date '+%Y-%m-%d %H:%M:%S') $1" >> "$FULL"; }
 # (never --remove-all) leaves active locks from restores or other Macs alone.
 # Returns 0 only when at least one stale lock was removed.
 unlock_stale() {
-  local uout urc
+  local uout urc n=0
   uout=$("$RESTIC" unlock 2>&1)
   urc=$?
-  if (( urc != 0 )) || print -r -- "$uout" | grep -qE 'successfully removed [1-9][0-9]* locks?'; then
+  if (( urc == 0 )) && [[ $uout =~ 'successfully removed ([1-9][0-9]*) locks?' ]]; then
+    n=$match[1]
+  fi
+  if (( urc != 0 || n > 0 )); then
     header "unlock"
     print -r -- "$uout" >> "$FULL"
   fi
-  (( urc == 0 )) && print -r -- "$uout" | grep -qE 'successfully removed [1-9][0-9]* locks?'
+  (( n > 0 )) || return 1
+  line "INFO unlock  removed $n stale lock(s)"
 }
 
 # Pick the clearest error line from plain restic output for status.log and alerts.
@@ -95,6 +100,11 @@ if (( ${#PATHS} == 0 )); then
   notify "Backup failed" "No folders are listed in ${PATHS_FILE/#$HOME/~}."
   exit 2
 fi
+if [[ ! -f "$EXCLUDES" || ! -r "$EXCLUDES" ]]; then
+  line "FAIL exit 2  no snapshot  \"excludes file missing or unreadable: ${EXCLUDES/#$HOME/~}\""
+  notify "Backup failed" "The excludes file at ${EXCLUDES/#$HOME/~} is missing or unreadable."
+  exit 2
+fi
 
 start=$(date +%s)
 print -r -- "$start" > "$LOGDIR/last-start"
@@ -116,54 +126,60 @@ fi
 # Live progress for Restic Pilot: restic writes a JSON status line every 5 s.
 header "backup"
 # iCloud and other online-only files stay in the cloud: reading them would download them.
-EXCLUDE_ARGS=(--exclude-caches --exclude-cloud-files --exclude "$LOGDIR/current-*.jsonl")
-[[ -f "$EXCLUDES" ]] && EXCLUDE_ARGS+=(--exclude-file "$EXCLUDES")
+EXCLUDE_ARGS=(--exclude-caches --exclude-cloud-files --exclude "$LOGDIR/current-*.jsonl" --exclude-file "$EXCLUDES")
 # restic writes progress to stdout and per-file errors to stderr; both are kept for the counts below.
 # --group-by host: the parent snapshot (used to skip unchanged files) is this Mac's latest one, even
 # if the folder list changed. Same grouping as forget below. Without it, a changed list rereads every file.
 run_backup() {
   RESTIC_PROGRESS_FPS=0.2 /usr/bin/caffeinate -i "$RESTIC" backup "${PATHS[@]}" "${EXCLUDE_ARGS[@]}" --host "$RESTIC_HOST" --group-by host --json > "$LOGDIR/current-run.jsonl" 2>"$LOGDIR/current-errors.jsonl"
 }
+log_attempt() {
+  awk '!/"message_type"[[:space:]]*:[[:space:]]*"status"/' "$LOGDIR/current-run.jsonl" "$LOGDIR/current-errors.jsonl" >> "$FULL"
+}
 run_backup
 rc=$?
+log_attempt
 # Exit 11 means the repository is locked. Clear stale locks and retry once only if one was removed.
 if (( rc == 11 )) && unlock_stale; then
   header "backup"
   run_backup
   rc=$?
+  log_attempt
 fi
 out=$(<"$LOGDIR/current-run.jsonl")
 errout=$(<"$LOGDIR/current-errors.jsonl")
-print -r -- "$out" | grep -v '"message_type":"status"' >> "$FULL"
-print -r -- "$errout" >> "$FULL"
-# Per-file errors: files deleted mid-backup ("no such file or directory") are harmless; the rest are not.
-errors=$(print -r -- "$out"$'\n'"$errout" | grep '"message_type":"error"')
-total=$(print -r -- "$errors" | grep -c '"message_type":"error"')
-vanished=$(print -r -- "$errors" | grep -c 'no such file or directory')
-# Only macOS privacy blocks ("operation not permitted") are fixed by Full Disk Access; a plain
-# "permission denied" is a file whose own permissions shut everyone out.
-denied=$(print -r -- "$errors" | grep -ci 'operation not permitted')
-# A privacy error goes first so the logged reason (which Restic Pilot's Security tab reads) shows it.
-# A long reason keeps its end, where restic puts the error kind ("operation not permitted"); jq
-# counts characters, not bytes, so the cut never splits a UTF-8 character.
-first=$( { print -r -- "$errors" | grep -i 'operation not permitted'; print -r -- "$errors" | grep -vi 'operation not permitted' | grep -v 'no such file or directory'; } | head -1 | /usr/bin/jq -r --arg home "$HOME" \
-  '(.error.message // empty) | split($home) | join("~") | gsub("[\r\n]"; " ") | if length > 160 then "…" + .[-159:] else . end' 2>/dev/null)
+if (( rc == 3 )); then
+  # A missing selected root can be reported outside the per-file JSON errors.
+  plain=$(/usr/bin/jq -Rr 'select(test("\\S")) | select((try (fromjson | type) catch "text") != "object")' \
+    "$LOGDIR/current-run.jsonl" "$LOGDIR/current-errors.jsonl") || plain="Could not read backup diagnostics"
+  # Per-file errors: files deleted mid-backup ("no such file or directory") are harmless; the rest are not.
+  errors=$(/usr/bin/jq -Rc 'fromjson? | objects | select(.message_type == "error")' \
+    "$LOGDIR/current-run.jsonl" "$LOGDIR/current-errors.jsonl") || plain="Could not read backup diagnostics"
+  total=$(print -r -- "$errors" | grep -c '"message_type":"error"')
+  vanished=$(print -r -- "$errors" | grep -c 'no such file or directory')
+  # Only macOS privacy blocks ("operation not permitted") are fixed by Full Disk Access; a plain
+  # "permission denied" is a file whose own permissions shut everyone out.
+  denied=$(print -r -- "$errors" | grep -ci 'operation not permitted')
+  # A privacy error goes first so the logged reason (which Restic Pilot's Security tab reads) shows it.
+  # A long reason keeps its end, where restic puts the error kind ("operation not permitted"); jq
+  # counts characters, not bytes, so the cut never splits a UTF-8 character.
+  first=$( { print -r -- "$errors" | grep -i 'operation not permitted'; print -r -- "$errors" | grep -vi 'operation not permitted' | grep -v 'no such file or directory'; } | head -1 | /usr/bin/jq -r --arg home "$HOME" \
+    '(.error.message // empty) | split($home) | join("~") | gsub("[\r\n]"; " ") | if length > 160 then "…" + .[-159:] else . end' 2>/dev/null)
+fi
 dur=$(( $(date +%s) - start ))
 # Bytes actually uploaded (after compression), the same number Snapshots shows.
 sum=$(print -r -- "$out" | grep '"message_type":"summary"' | /usr/bin/jq -r \
   '"snapshot \(.snapshot_id[0:8])  \(.files_new) new, \(.files_changed) changed  +\(.data_added_packed) bytes"' 2>/dev/null)
-err=$(print -r -- "$out"$'\n'"$errout" | grep -E '"message_type":"(error|exit_error)"' | tail -1 | /usr/bin/jq -r '(.message // .error.message // empty) | gsub("[\r\n]+"; " ")' 2>/dev/null)
-[[ -z "$err" ]] && err=$(first_reason "$out"$'\n'"$errout")
-
 if (( rc == 0 )); then
   line "OK   $sum  ${dur}s"
   date +%s > "$LOGDIR/last-success"
-elif (( rc == 3 )) && (( total > 0 && vanished == total )); then
+elif (( rc == 3 && total > 0 && vanished == total )) && [[ -z "$plain" ]]; then
   # Only files deleted while restic read them: the snapshot holds everything that still exists.
   line "OK   $sum  ${dur}s  \"$vanished file$( (( vanished == 1 )) || print s) vanished while being read\""
   date +%s > "$LOGDIR/last-success"
 elif (( rc == 3 )); then
   # Snapshot saved, but some files could not be read.
+  [[ -z "$first" && -n "$plain" ]] && first=$(first_reason "$plain")
   unreadable=$(( total - vanished ))
   if (( unreadable == 1 )); then files="1 file"; elif (( unreadable > 1 )); then files="$unreadable files"; else files="Some files"; fi
   line "WARN $sum  ${dur}s  \"$files unreadable: ${first:-see ${FULL:t}}\""
@@ -175,6 +191,8 @@ elif (( rc == 3 )); then
   # Preserve the last complete backup and defer retention until a complete run.
   exit 3
 else
+  err=$(print -r -- "$out"$'\n'"$errout" | grep -E '"message_type":"(error|exit_error)"' | tail -1 | /usr/bin/jq -r '(.message // .error.message // empty) | gsub("[\r\n]+"; " ")' 2>/dev/null)
+  [[ -z "$err" ]] && err=$(first_reason "$out"$'\n'"$errout")
   line "FAIL exit $rc  no snapshot  \"${err:-see ${FULL:t}}\""
   notify "Backup failed" "${err:-Unknown error (exit $rc)}. Last good backup: $(lastgood)."
   exit $rc
@@ -201,9 +219,36 @@ if (( rc == 0 )) && [[ -f "$BM_CONFIG_DIR/enable-heartbeat-${BM_SCOPE%% *}" ]]; 
   unset ping_url
 fi
 
+# Update the scoped cache only after decoding one complete stats object. A failed
+# measurement must leave the previous sample and its original timestamp intact.
+record_stats() {
+  local stats measuredAt size tmp
+  stats=$("$RESTIC" stats --mode raw-data --json --no-lock 2>/dev/null) || return 1
+  measuredAt=$(date -u '+%Y-%m-%dT%H:%M:%SZ') || return 1
+  size=$(/usr/bin/jq -sr 'select(length == 1) | .[0] | objects |
+    if has("total_size") then .total_size | numbers else empty end' <<< "$stats" 2>/dev/null) || return 1
+  [[ -n "$size" ]] && line "OK   repository size $size bytes"
+  tmp=$(mktemp "$LOGDIR/.stats-cache.XXXXXX") || return 1
+  if /usr/bin/jq -se --arg measuredAt "$measuredAt" '
+    select(length == 1) | .[0] | objects | {
+      measuredAt: $measuredAt, source: "scheduled",
+      totalSize: (.total_size // 0),
+      totalUncompressedSize: (.total_uncompressed_size // 0),
+      compressionSpaceSaving: (.compression_space_saving // 0),
+      totalBlobCount: (.total_blob_count // 0),
+      snapshotsCount: (.snapshots_count // 0)
+    } | select(del(.measuredAt, .source) | all(.[]; type == "number"))
+  ' <<< "$stats" > "$tmp" 2>/dev/null; then
+    mv -f "$tmp" "$LOGDIR/stats-cache.json" && return 0
+  fi
+  rm -f "$tmp"
+  return 1
+}
+
 # Daily: forget old snapshots and prune.
 today=$(date +%Y-%m-%d)
-if [[ "$(cat "$LOGDIR/last-prune" 2>/dev/null)" != "$today" ]]; then
+if [[ "$(cat "$LOGDIR/last-prune" 2>/dev/null)" != "$today" &&
+      "$(cat "$LOGDIR/last-cleanup-attempt" 2>/dev/null)" != "$today" ]]; then
   unlock_stale || true
   header "forget"
   t0=$(date +%s)
@@ -214,10 +259,10 @@ if [[ "$(cat "$LOGDIR/last-prune" 2>/dev/null)" != "$today" ]]; then
   removed=$(print -r -- "$result" | grep -oE 'remove [0-9]+ snapshots' | awk '{s+=$2} END {print s+0}')
   if (( frc == 0 )); then
     print -r -- "$today" > "$LOGDIR/last-prune"; line "OK   forget+prune  removed $removed snapshots  $(( $(date +%s) - t0 ))s"
-    # Daily record of what the repository holds in B2, for Restic Pilot's growth chart.
-    size=$("$RESTIC" stats --mode raw-data --json --no-lock 2>/dev/null | /usr/bin/jq -r '.total_size // empty')
-    [[ -n "$size" ]] && line "OK   repository size $size bytes"
+    rm -f "$LOGDIR/last-cleanup-attempt"
+    record_stats
   else
+    print -r -- "$today" > "$LOGDIR/last-cleanup-attempt"
     reason=$(first_reason "$result")
     line "FAIL forget+prune  \"${reason:-see ${FULL:t}}\""
     if [[ -n "$reason" ]]; then

@@ -45,6 +45,7 @@ extension RunRecord.Outcome {
         case .warn: .orange
         case .start: .blue
         case .alert: .purple
+        case .info: .secondary
         }
     }
 
@@ -56,6 +57,7 @@ extension RunRecord.Outcome {
         case .warn: "exclamationmark.triangle.fill"
         case .start: "play.circle"
         case .alert: "bell.badge.fill"
+        case .info: "info.circle"
         }
     }
 
@@ -67,6 +69,7 @@ extension RunRecord.Outcome {
         case .warn: "Warning"
         case .start: "Started"
         case .alert: "Alert sent"
+        case .info: "Info"
         }
     }
 }

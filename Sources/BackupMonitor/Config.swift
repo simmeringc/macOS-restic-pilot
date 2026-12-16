@@ -58,6 +58,15 @@ struct BackupConfig: Equatable, Sendable {
         mirrorKeep = (value("MIRROR_KEEP") ?? "").split(separator: " ").map(String.init)
     }
 
+    enum ExcludesState: Equatable, Sendable { case readable, missing, unreadable }
+
+    static func excludesState(at url: URL) -> ExcludesState {
+        let path = url.path(percentEncoded: false)
+        var info = stat()
+        guard stat(path, &info) == 0 else { return errno == ENOENT ? .missing : .unreadable }
+        return (info.st_mode & S_IFMT) == S_IFREG && access(path, R_OK) == 0 ? .readable : .unreadable
+    }
+
     static func load(from url: URL, home: URL) -> BackupConfig {
         var homePath = home.path(percentEncoded: false)
         if homePath.count > 1, homePath.hasSuffix("/") { homePath.removeLast() }
@@ -113,7 +122,18 @@ struct BackupConfig: Equatable, Sendable {
     /// server does not.
     var needsStorageKey: Bool { BackupConfig.needsStorageKey(repository) }
     /// The repository is in Backblaze B2 (native or through its S3 endpoint), so the B2 API applies.
-    var isBackblaze: Bool { repository.contains("backblazeb2.com") || repository.hasPrefix("b2:") }
+    var isBackblaze: Bool {
+        let location = repository.lowercased()
+        if location.hasPrefix("b2:") { return true }
+        guard location.hasPrefix("s3:") else { return false }
+        var endpoint = location.dropFirst(3)
+        if endpoint.hasPrefix("https://") { endpoint = endpoint.dropFirst(8) }
+        else if endpoint.hasPrefix("http://") { endpoint = endpoint.dropFirst(7) }
+        // Only parse the authority. The bucket and prefix may contain arbitrary text.
+        let authority = endpoint.prefix { !"/?#".contains($0) }
+        guard let host = URLComponents(string: "https://" + authority, encodingInvalidCharacters: false)?.host else { return false }
+        return host == "backblazeb2.com" || host.hasSuffix(".backblazeb2.com")
+    }
     /// Keychain items the backup needs for this repository: the password (unless a password file
     /// is used) and, for cloud storage, the storage key.
     var requiredKeychainItems: [String] {

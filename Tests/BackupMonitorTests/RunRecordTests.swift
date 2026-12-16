@@ -48,6 +48,17 @@ import Testing
         #expect(run.summary == "Failed: unable to open repository (exit 1)")
     }
 
+    @Test func staleLockRecoveryIsInformationalAndSeparateFromCleanup() throws {
+        let run = try parse("2026-10-07 15:01 INFO unlock  removed 1 stale lock(s)")
+        #expect(run.outcome == .info && run.kind == .other)
+        #expect(run.count == 1 && run.summary == "Cleared 1 stale lock")
+        #expect(run.shownOutcome.tint == .secondary)
+        #expect(run.shownOutcome.symbol == "info.circle")
+        #expect(run.shownOutcome.label == "Info")
+        let multiple = try parse("2026-10-07 15:02 INFO unlock  removed 12 stale locks")
+        #expect(multiple.count == 12 && multiple.summary == "Cleared 12 stale locks")
+    }
+
     @Test func housekeeping() throws {
         let mirror = try parse("2026-10-07 15:00 OK   config mirror 504 files")
         #expect(mirror.kind == .configs && mirror.count == 504)

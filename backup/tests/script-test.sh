@@ -88,12 +88,29 @@ ok "notify passes the alert text as arguments, never as script source"
 
 # Exercise the real wrapper against a stand-in executable. Keep the whole fixture
 # beneath the temporary home, and bypass caffeinate so tests never affect sleep.
-cp "$SRC/bin/restic-data" "$SRC/bin/restic-data-restore-test" "$BIN_DIR/"
+cp "$SRC/bin/restic-data-restore-test" "$BIN_DIR/"
+sed 's|/usr/bin/security|"$HOME/.local/bin/security"|g' "$SRC/bin/restic-data" > "$BIN_DIR/restic-data"
+if grep -q '/usr/bin/security' "$BIN_DIR/restic-data"; then fail "real security command left in fixture"; fi
+cat > "$BIN_DIR/security" <<'MOCK'
+#!/bin/zsh
+[[ $1 == find-generic-password && $2 == -s && $4 == -w ]] || exit 9
+if [[ $3 == "$FAIL_ITEM" ]]; then
+  [[ $LOOKUP == empty ]] && exit 0
+  print -r -- "partial output"
+  exit 1
+fi
+print -r -- "mock-$3"
+MOCK
 sed 's|/usr/bin/caffeinate -i ||g' "$SRC/bin/restic-data-backup" > "$BIN_DIR/restic-data-backup"
 cat > "$BIN_DIR/mock-restic" <<'MOCK'
 #!/bin/zsh
 print -r -- "$RESTIC_REPOSITORY $*" >> "$HOME/commands"
 case $1 in
+  credentials)
+    case $RESTIC_REPOSITORY in
+      s3:*) [[ $AWS_ACCESS_KEY_ID == mock-id && $AWS_SECRET_ACCESS_KEY == mock-key ]] ;;
+      b2:*) [[ $B2_ACCOUNT_ID == mock-id && $B2_ACCOUNT_KEY == mock-key ]] ;;
+    esac ;;
   backup)
     zmodload zsh/system || exit 9
     if zsystem flock -t 0 -f other "$HOME/Library/Logs/restic-data/.settings-lock" 2>/dev/null; then
@@ -101,6 +118,8 @@ case $1 in
       exit 9
     fi
     if [[ $MODE == stale-lock && -e "$HOME/stale-lock" ]]; then
+      print -r -- '{"message_type":"status","current_files":["skip-progress"]}'
+      print -r -- '{"message_type":"exit_error","message":"attempt-one"}'
       print -u2 -r -- "unable to create lock in backend: repository is already locked by PID 999 on test"
       exit 11
     fi
@@ -111,13 +130,19 @@ case $1 in
     print -r -- '{"message_type":"summary","snapshot_id":"12345678","files_new":1,"files_changed":0,"data_added_packed":120}'
     case $MODE in
       partial) print -u2 -r -- '{"message_type":"error","error":{"message":"permission denied"}}'; exit 3 ;;
+      vanished|mixed-out|mixed-err)
+        print -u2 -r -- '{"message_type":"error","error":{"message":"no such file or directory"}}'
+        print -r -- '  '
+        [[ $MODE == mixed-out ]] && print -r -- "warning: selected root does not exist"
+        [[ $MODE == mixed-err ]] && print -u2 -r -- "error: selected root does not exist"
+        exit 3 ;;
       moved) print -r -- 'RESTIC_REPOSITORY="/nonexistent/other"' >> "$BACKUP_MONITOR_CONFIG_DIR/config" ;;
     esac ;;
   unlock)
     for arg in "$@"; do [[ $arg != --remove-all ]] || exit 9; done
     if [[ -e "$HOME/stale-lock" ]]; then
       rm -f "$HOME/stale-lock"
-      print -r -- "successfully removed 1 locks"
+      print -r -- "successfully removed ${LOCK_COUNT:-1} locks"
     else
       print -r -- "repository mock opened"
     fi ;;
@@ -132,7 +157,14 @@ case $1 in
     fi
     print -r -- "remove 2 snapshots" ;;
   stats)
-    print -r -- '{"total_size":4096}' ;;
+    [[ "$*" == "stats --mode raw-data --json --no-lock" ]] || exit 7
+    case $MODE in
+      empty-stats) print -r -- '{}' ;;
+      zero-stats) print -r -- '{"total_size":0}' ;;
+      broken-stats) print -r -- '{"total_size":' ;;
+      failed-stats) print -r -- '{"total_size":99}'; exit 1 ;;
+      *) print -r -- '{"total_size":4096,"total_uncompressed_size":8192,"compression_space_saving":50.5,"total_blob_count":20,"snapshots_count":4}' ;;
+    esac ;;
   check)
     [[ " $* " == *" --retry-lock=60m "* ]] || exit 7
     [[ ! -e "$HOME/stale-lock" ]] || exit 11
@@ -159,10 +191,48 @@ chmod +x "$BIN_DIR/"*
 print -r -- 'RESTIC_BIN="$HOME/.local/bin/mock-restic"
 RESTIC_PASSWORD_FILE="$HOME/mock-password"
 MIRROR_DIR=""' >> "$BM_CONFIG"
+cp "$BM_CONFIG" "$T/local-config"
+for scheme in s3 b2; do
+  print -r -- "RESTIC_REPOSITORY=\"$scheme:fixture\"" >> "$BM_CONFIG"
+  print -r -- 'KEYCHAIN_B2_KEY_ID="id"
+KEYCHAIN_B2_KEY="key"' >> "$BM_CONFIG"
+  : > "$HOME/commands"
+  for item in id key; do
+    for lookup in failed empty; do
+      FAIL_ITEM=$item LOOKUP=$lookup "$BIN_DIR/restic-data" credentials && fail "$scheme accepted $lookup $item" || rc=$?
+      [[ $rc == 1 && ! -s "$HOME/commands" ]] || fail "$scheme ran restic with $lookup $item"
+    done
+  done
+  "$BIN_DIR/restic-data" credentials || fail "valid $scheme credentials were not passed"
+done
+cp "$T/local-config" "$BM_CONFIG"
+: > "$HOME/commands"
+ok "both storage backends reject failed or empty lookups before launching restic"
+
 mkdir -p "$HOME/Projects" "$HOME/Other Folder"
 printf '# Selected folders\nProjects\nOther Folder' > "$PATHS_FILE"
-: > "$EXCLUDES"
 print 1234 > "$LOG/last-success"
+for condition in missing unreadable; do
+  if [[ $condition == unreadable ]]; then : > "$EXCLUDES"; chmod 000 "$EXCLUDES"; fi
+  : > "$CALLS"; : > "$LOG/status.log"
+  "$BIN_DIR/restic-data-backup" && fail "$condition excludes accepted" || rc=$?
+  [[ $rc == 2 && ! -s "$HOME/commands" && $(<$LOG/last-success) == 1234 ]] || fail "$condition excludes reached restic"
+  grep -Fq 'FAIL exit 2  no snapshot  "excludes file missing or unreadable: ~/.config/backup-monitor/excludes"' "$LOG/status.log" || fail "missing excludes reason"
+  grep -Fq 'Backup failed|The excludes file at ~/.config/backup-monitor/excludes is missing or unreadable.' "$CALLS" || fail "missing excludes alert"
+done
+chmod 600 "$EXCLUDES"
+ok "missing and unreadable excludes block backup before restic runs"
+
+for mode in mixed-out mixed-err; do
+  : > "$HOME/commands"; : > "$CALLS"; : > "$LOG/status.log"
+  MODE=$mode "$BIN_DIR/restic-data-backup" && fail "plain-text warning was ignored" || rc=$?
+  [[ $rc == 3 && $(<$LOG/last-success) == 1234 && $(wc -l < "$HOME/commands") -eq 1 ]] || fail "mixed errors advanced backup or maintenance"
+  grep -q 'WARN snapshot 12345678.*selected root does not exist' "$LOG/status.log" || fail "missing $mode warning"
+  grep -q 'Backup incomplete|.*selected root does not exist' "$CALLS" || fail "missing $mode alert"
+done
+: > "$HOME/commands"
+ok "plain-text warnings on either stream prevent vanished-only success and skip maintenance"
+
 MODE=partial "$BIN_DIR/restic-data-backup" && fail "partial backup returned success" || rc=$?
 [[ $rc == 3 && $(<$LOG/last-success) == 1234 ]] || fail "partial backup replaced last success"
 grep -q 'WARN snapshot 12345678.*1 file unreadable' "$LOG/status.log" || fail "partial snapshot was not reported"
@@ -207,11 +277,22 @@ print -r -- "$month" > "$LOG/last-check"
 print -r -- "$month" > "$LOG/last-restore-test"
 
 : > "$HOME/commands"; : > "$CALLS"; : > "$LOG/status.log"
+MODE=vanished "$BIN_DIR/restic-data-backup" || fail "vanished-only run was not successful"
+grep -q 'OK   snapshot 12345678.*1 file vanished' "$LOG/status.log" || fail "missing vanished count"
+[[ $(<$LOG/last-success) != 1234 && ! -s $CALLS && ! -s $EXCLUDES ]] || fail "vanished run did not advance cleanly"
+grep -Fq -- "--exclude-file $EXCLUDES" "$HOME/commands" || fail "empty excludes was not passed to restic"
+ok "empty excludes and vanished-only errors still allow a successful snapshot"
+
+: > "$HOME/commands"; : > "$CALLS"; : > "$LOG/status.log"
 : > "$HOME/stale-lock"
 MODE=stale-lock "$BIN_DIR/restic-data-backup" || fail "backup did not recover from a stale exclusive lock"
 [[ ! -e "$HOME/stale-lock" ]] || fail "stale lock was not removed during backup retry"
 [[ $(grep -c ' backup ' "$HOME/commands") -eq 2 && $(grep -c ' unlock$' "$HOME/commands") -eq 1 ]] || fail "unexpected commands on stale-lock retry: $(<"$HOME/commands")"
 grep -q 'OK   snapshot 12345678' "$LOG/status.log" || fail "recovered backup did not record OK"
+grep -Fq 'INFO unlock  removed 1 stale lock(s)' "$LOG/status.log" || fail "missing unlock event"
+full="$LOG/restic-$month.log"
+grep -q 'attempt-one' "$full" && grep -q 'PID 999 on test' "$full" || fail "lost first attempt output"
+if grep -q 'skip-progress' "$full"; then fail "progress leaked into full log"; fi
 ok "backup clears a stale exclusive lock and retries once"
 
 : > "$HOME/commands"; : > "$CALLS"; : > "$LOG/status.log"
@@ -219,16 +300,49 @@ MODE=live-lock "$BIN_DIR/restic-data-backup" && fail "live lock was ignored" || 
 [[ $rc == 11 && $(grep -c ' backup ' "$HOME/commands") -eq 1 && $(grep -c ' unlock$' "$HOME/commands") -eq 1 ]] || fail "unexpected commands on live lock (rc=$rc): $(<"$HOME/commands")"
 grep -q 'FAIL exit 11  no snapshot  "unable to create lock in backend: repository is already locked by PID 555 on other-mac"' "$LOG/status.log" || fail "live lock failure reason missing: $(<"$LOG/status.log")"
 grep -q '^Backup failed|unable to create lock in backend: repository is already locked by PID 555 on other-mac' "$CALLS" || fail "live lock alert missing: $(<"$CALLS")"
+if grep -q 'INFO unlock' "$LOG/status.log"; then fail "live lock reported cleared"; fi
 ok "backup does not retry a live lock and surfaces the lock error"
 
 : > "$HOME/commands"; : > "$CALLS"; : > "$LOG/status.log"
 rm -f "$LOG/last-prune"
 : > "$HOME/stale-lock"
-"$BIN_DIR/restic-data-backup" || fail "daily forget+prune failed with a stale lock present"
+LOCK_COUNT=12 "$BIN_DIR/restic-data-backup" || fail "daily forget+prune failed with a stale lock present"
+grep -Fq 'INFO unlock  removed 12 stale lock(s)' "$LOG/status.log" || fail "wrong unlock count"
 [[ ! -e "$HOME/stale-lock" ]] || fail "stale lock was not removed before forget+prune"
 grep -q 'OK   forget+prune  removed 2 snapshots' "$LOG/status.log" || fail "forget+prune did not succeed: $(<"$LOG/status.log")"
 grep -q 'OK   repository size 4096 bytes' "$LOG/status.log" || fail "repository size not recorded after forget+prune"
 ok "daily cleanup clears stale locks before forget+prune and passes --retry-lock"
+
+cache="$LOG/stats-cache.json"
+[[ $(grep -c ' stats ' "$HOME/commands") -eq 1 ]] || fail "expected one stats measurement"
+/usr/bin/jq -e '
+  (.measuredAt | fromdateiso8601 > 0) and
+  (del(.measuredAt) == {source:"scheduled",totalSize:4096,totalUncompressedSize:8192,
+    compressionSpaceSaving:50.5,totalBlobCount:20,snapshotsCount:4})
+' "$cache" >/dev/null || fail "wrong stats cache schema"
+ok "one daily stats call produces the scoped scheduled cache with all fields"
+
+for mode in empty-stats zero-stats; do
+  rm -f "$LOG/last-prune"; : > "$LOG/status.log"
+  MODE=$mode "$BIN_DIR/restic-data-backup" || fail "$mode backup failed"
+  /usr/bin/jq -e 'del(.measuredAt) == {source:"scheduled",totalSize:0,totalUncompressedSize:0,
+    compressionSpaceSaving:0,totalBlobCount:0,snapshotsCount:0}' "$cache" >/dev/null || fail "$mode defaults"
+  if [[ $mode == zero-stats ]]; then
+    grep -q 'OK   repository size 0 bytes' "$LOG/status.log" || fail "explicit zero size omitted"
+  elif grep -q 'repository size' "$LOG/status.log"; then fail "invented size for omitted total"; fi
+done
+ok "empty stats default to zero and only an explicit total produces a size event"
+
+cp "$cache" "$T/last-stats"
+for mode in broken-stats failed-stats; do
+  rm -f "$LOG/last-prune"; : > "$LOG/status.log"
+  MODE=$mode "$BIN_DIR/restic-data-backup" || fail "$mode failed the backup"
+  cmp -s "$cache" "$T/last-stats" || fail "$mode overwrote cached evidence"
+  if grep -q 'repository size' "$LOG/status.log"; then fail "$mode logged an invalid measurement"; fi
+  leftovers=("$LOG"/.stats-cache.*(N))
+  (( ! $#leftovers )) || fail "temporary stats file left behind"
+done
+ok "invalid and failed measurements leave the last cache intact"
 
 : > "$HOME/commands"; : > "$CALLS"; : > "$LOG/status.log"
 rm -f "$LOG/last-prune"
@@ -236,6 +350,15 @@ MODE=forget-locked "$BIN_DIR/restic-data-backup" || fail "backup run failed when
 grep -q 'FAIL forget+prune  "unable to create lock in backend: repository is already locked by PID 555 on other-mac"' "$LOG/status.log" || fail "cleanup failure reason missing: $(<"$LOG/status.log")"
 grep -q '^Cleanup failed|unable to create lock in backend: repository is already locked by PID 555 on other-mac\. Details in restic-' "$CALLS" || fail "cleanup alert reason missing: $(<"$CALLS")"
 ok "failed cleanup logs and alerts the real error reason"
+
+[[ $(<$LOG/last-cleanup-attempt) == "$today" && ! -e "$LOG/last-prune" ]] || fail "wrong cleanup failure markers"
+MODE=forget-locked "$BIN_DIR/restic-data-backup" || fail "second hourly run failed"
+[[ $(grep -c ' forget ' "$HOME/commands") -eq 1 && $(grep -c '^Cleanup failed' "$CALLS") -eq 1 ]] || fail "same-day cleanup retried"
+if grep -q ' stats ' "$HOME/commands"; then fail "stats ran after failed cleanup"; fi
+print "2000-01-01" > "$LOG/last-cleanup-attempt"
+"$BIN_DIR/restic-data-backup" || fail "next-day cleanup failed"
+[[ $(grep -c ' forget ' "$HOME/commands") -eq 2 && ! -e "$LOG/last-cleanup-attempt" && $(<$LOG/last-prune) == "$today" ]] || fail "cleanup backoff did not reset"
+ok "failed daily cleanup waits until the next day and success clears backoff"
 
 : > "$HOME/commands"; : > "$CALLS"; : > "$LOG/status.log"
 print -r -- "$today" > "$LOG/last-prune"

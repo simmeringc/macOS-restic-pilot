@@ -16,7 +16,9 @@ import Foundation
 ///   2026-10-07 18:30 OK   restore 2 items from c3b67e1c to ~/Downloads/2026-10-07_restore-c3b67e1c  2408827 bytes  3s
 /// Older lines record "+<n> MB" instead of bytes; both are read.
 struct RunRecord: Identifiable, Hashable {
-    enum Outcome: String { case ok = "OK", fail = "FAIL", skip = "SKIP", warn = "WARN", start = "START", alert = "ALERT" }
+    enum Outcome: String {
+        case ok = "OK", fail = "FAIL", skip = "SKIP", warn = "WARN", start = "START", alert = "ALERT", info = "INFO"
+    }
     enum Kind: String { case backup = "Backup", configs = "Config mirror", cleanup = "Cleanup", check = "Integrity check",
                         watchdog = "Watchdog", alert = "Alert", size = "Repository size", restore = "Restore", restoreTest = "Restore test",
                         preview = "Quick Look", compare = "Compare", other = "Other" }
@@ -69,6 +71,7 @@ struct RunRecord: Identifiable, Hashable {
     private static func kind(of detail: String, outcome: Outcome) -> Kind {
         switch outcome {
         case .alert: return .alert
+        case .info: return .other
         case .start: return detail.hasPrefix("backup") ? .backup : .other
         case .skip: return .backup
         default: break
@@ -91,6 +94,7 @@ struct RunRecord: Identifiable, Hashable {
         "snapshot": #"snapshot ([0-9a-f]{8})"#, "new": #"(\d+) new"#, "changed": #"(\d+) changed"#,
         "bytes": #"\+(\d+) bytes"#, "mb": #"\+(\d+) MB"#, "duration": #"\s(\d+)s(?:\s|$)"#,
         "mirrored": #"config mirror (\d+) files"#, "removed": #"removed (\d+) snapshots"#,
+        "unlocked": #"^unlock\s+removed (\d+) stale lock(?:s|\(s\))?$"#,
         "unreadable": #"(\d+) files? unreadable"#, "size": #"repository size (\d+) bytes"#,
         "items": #"restore (?:local )?(\d+) items?"#, "matched": #"(\d+) files? matched"#, "restored": #"\s(\d+) bytes"#,
     ].mapValues { try! NSRegularExpression(pattern: $0) }
@@ -115,6 +119,7 @@ struct RunRecord: Identifiable, Hashable {
         switch kind {
         case .configs: count = capture("mirrored").flatMap(Int.init)
         case .cleanup: count = capture("removed").flatMap(Int.init)
+        case .other where outcome == .info: count = capture("unlocked").flatMap(Int.init)
         case .backup where outcome == .warn: count = capture("unreadable").flatMap(Int.init)
         case .size: repositoryBytes = capture("size").flatMap(Int64.init)
         case .restore:
@@ -196,6 +201,8 @@ struct RunRecord: Identifiable, Hashable {
             return "Failed" + (quoted.map { ": \($0)" } ?? "")
         case (.alert, _):
             return detail
+        case (.other, .info):
+            return count.map { "Cleared \($0) stale lock\($0 == 1 ? "" : "s")" } ?? detail
         case (.restoreTest, .ok):
             let files = count.map { "\($0) random file\($0 == 1 ? "" : "s")" } ?? "Random files"
             return "Restored \(files) and compared them with the originals: identical" + (repositoryBytes.map { " (\(Format.bytes($0)))" } ?? "")

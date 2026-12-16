@@ -12,11 +12,17 @@ else
   export RESTIC_PASSWORD_COMMAND="/usr/bin/security find-generic-password -s $KEYCHAIN_REPO_PASSWORD -w"
 fi
 case "$RESTIC_REPOSITORY" in
-  s3:*)
-    export AWS_ACCESS_KEY_ID="$(/usr/bin/security find-generic-password -s "$KEYCHAIN_B2_KEY_ID" -w)" || exit 1
-    export AWS_SECRET_ACCESS_KEY="$(/usr/bin/security find-generic-password -s "$KEYCHAIN_B2_KEY" -w)" || exit 1 ;;
-  b2:*)
-    export B2_ACCOUNT_ID="$(/usr/bin/security find-generic-password -s "$KEYCHAIN_B2_KEY_ID" -w)" || exit 1
-    export B2_ACCOUNT_KEY="$(/usr/bin/security find-generic-password -s "$KEYCHAIN_B2_KEY" -w)" || exit 1 ;;
+  s3:*|b2:*)
+    # Check both lookups before exporting. An export alone hides a failed lookup.
+    key_id=$(/usr/bin/security find-generic-password -s "$KEYCHAIN_B2_KEY_ID" -w) || exit 1
+    [[ -n "$key_id" ]] || exit 1
+    key=$(/usr/bin/security find-generic-password -s "$KEYCHAIN_B2_KEY" -w) || exit 1
+    [[ -n "$key" ]] || exit 1
+    if [[ $RESTIC_REPOSITORY == s3:* ]]; then
+      export AWS_ACCESS_KEY_ID="$key_id" AWS_SECRET_ACCESS_KEY="$key"
+    else
+      export B2_ACCOUNT_ID="$key_id" B2_ACCOUNT_KEY="$key"
+    fi
+    unset key_id key ;;
 esac
 exec "$RESTIC_BIN" "$@"

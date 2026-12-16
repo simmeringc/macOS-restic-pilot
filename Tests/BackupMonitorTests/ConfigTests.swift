@@ -55,6 +55,40 @@ import Testing
         #expect(config.watchdogHours == 3 && config.mirrorKeep == ["a", "b"])
     }
 
+    @Test func recognizesOnlyNativeB2AndBackblazeS3Hosts() {
+        for repository in [
+            "b2:my-bucket", "B2:my-bucket:path", "s3:s3.us-west-004.backblazeb2.com/my-bucket",
+            "s3:https://s3.eu-central-003.backblazeb2.com:443/my-bucket",
+            "S3:HTTP://operator@S3.BACKBLAZEB2.COM:80/my-bucket", "s3:backblazeb2.com?region=west#path"
+        ] {
+            #expect(BackupConfig(values: ["RESTIC_REPOSITORY": repository], home: home).isBackblaze, "\(repository)")
+        }
+        for repository in [
+            "/tmp/backblazeb2.com", "s3:s3.amazonaws.com/backblazeb2.com", "s3:evilbackblazeb2.com/bucket",
+            "s3:backblazeb2.com.evil.com/bucket", "rest:https://backblazeb2.com/repo", "sftp:host:/backblazeb2.com",
+            "s3:backblazeb2.com@example.org/bucket", "s3:example.org?redirect=backblazeb2.com",
+            "s3:example.org#backblazeb2.com", "s3:ftp://backblazeb2.com/bucket"
+        ] {
+            #expect(!BackupConfig(values: ["RESTIC_REPOSITORY": repository], home: home).isBackblaze, "\(repository)")
+        }
+    }
+
+    @Test func excludesMustBeReadableButMayBeEmpty() throws {
+        let fm = FileManager.default
+        let folder = fm.temporaryDirectory.appending(path: UUID().uuidString)
+        try fm.createDirectory(at: folder, withIntermediateDirectories: false)
+        defer { try? fm.removeItem(at: folder) }
+        let file = folder.appending(path: "excludes")
+        #expect(BackupConfig.excludesState(at: folder) == .unreadable)
+        #expect(BackupConfig.excludesState(at: file) == .missing)
+        try Data().write(to: file)
+        #expect(BackupConfig.excludesState(at: file) == .readable)
+        try fm.setAttributes([.posixPermissions: 0], ofItemAtPath: file.path)
+        #expect(BackupConfig.excludesState(at: file) == .unreadable)
+        try fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: file.path)
+        #expect(BackupConfig.excludesState(at: file) == .readable)
+    }
+
     @Test func destinationAndPlaceFollowTheRepository() {
         func config(_ repository: String) -> BackupConfig {
             BackupConfig(values: ["RESTIC_REPOSITORY": repository], home: home, hostName: "h")
