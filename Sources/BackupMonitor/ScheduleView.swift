@@ -5,6 +5,8 @@ import SwiftUI
 /// The moving parts: setup, launchd jobs, what gets backed up, retention, and the config mirror.
 struct ScheduleView: View {
     @Environment(BackupModel.self) private var model
+    @State private var scriptCache = ScriptFileCache()
+    @State private var mirrorCache = MirrorCache()
     @State private var mirror: MirrorInfo?
     @State private var files: [String: ScriptFile] = [:]
     @State private var expanded: Set<String>
@@ -17,7 +19,7 @@ struct ScheduleView: View {
                 set: { open in if open { expanded.insert(id) } else { expanded.remove(id) } })
     }
 
-    struct MirrorInfo { let files: Int; let updated: Date?; let brewEntries: Int }
+    struct MirrorInfo: Sendable { let files: Int; let updated: Date?; let brewEntries: Int }
 
     var body: some View {
         Form {
@@ -79,27 +81,52 @@ struct ScheduleView: View {
             }
         }
         .formStyle(.grouped)
-        .task {
-            if let mirrorURL = Paths.configMirror { mirror = await Self.readMirror(mirrorURL) }
+        .task(id: model.refreshedAt) {
+            let directory = Paths.configMirror
+            let scope = Paths.config.scope
+            let lastMirror = model.runs.first { $0.kind == .configs }
+            let updated = await scriptCache.readAll(BackupScript.all, home: Paths.home, mirror: directory)
+            guard !Task.isCancelled else { return }
+            files = updated
+            let info = await mirrorCache.readMirror(directory, scope: scope, lastMirror: lastMirror)
+            guard !Task.isCancelled else { return }
+            mirror = info
         }
-        .task(id: model.refreshedAt) { files = await ScriptFile.readAll() }
         .navigationTitle("Schedule")
     }
 
-    private static func readMirror(_ mirrorURL: URL) async -> MirrorInfo {
-        await Task.detached {
-            let home = mirrorURL.appending(path: "home")
+    actor MirrorCache {
+        private struct Key: Equatable {
+            let scope: String
+            let directory: URL
+            let root: FileStamp?
+            let home: FileStamp?
+            let brewfile: FileStamp?
+            // A nested sync can preserve directory mtimes. Refresh once on its result.
+            let lastMirror: RunRecord?
+        }
+        private var cached: (Key, MirrorInfo)?
+        private(set) var scans = 0
+
+        func readMirror(_ directory: URL?, scope: String, lastMirror: RunRecord?) -> MirrorInfo? {
+            guard let directory else { cached = nil; return nil }
+            let home = directory.appending(path: "home")
+            let brewfile = directory.appending(path: "Brewfile")
+            let key = Key(scope: scope, directory: directory, root: FileStamp(directory), home: FileStamp(home),
+                          brewfile: FileStamp(brewfile), lastMirror: lastMirror)
+            if let cached, cached.0 == key { return cached.1 }
+            scans += 1
             var count = 0
             let walker = FileManager.default.enumerator(at: home, includingPropertiesForKeys: [.isRegularFileKey])
             while let url = walker?.nextObject() as? URL {
                 if (try? url.resourceValues(forKeys: [.isRegularFileKey]))?.isRegularFile == true { count += 1 }
             }
-            let brewfile = mirrorURL.appending(path: "Brewfile")
-            let updated = (try? brewfile.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate
             let entries = ((try? String(contentsOf: brewfile, encoding: .utf8)) ?? "")
                 .split(separator: "\n").filter { !$0.hasPrefix("#") && !$0.isEmpty }.count
-            return MirrorInfo(files: count, updated: updated, brewEntries: entries)
-        }.value
+            let info = MirrorInfo(files: count, updated: key.brewfile?.modified, brewEntries: entries)
+            cached = (key, info)
+            return info
+        }
     }
 }
 

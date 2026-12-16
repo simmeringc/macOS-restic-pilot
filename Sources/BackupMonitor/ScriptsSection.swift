@@ -93,24 +93,84 @@ struct ScriptFile: Sendable {
     let executable: Bool
     /// Whether the config mirror holds the same bytes; nil when the mirror is off.
     let mirrored: Bool?
+}
 
-    static func readAll() async -> [String: ScriptFile] {
-        await Task.detached {
-            var result: [String: ScriptFile] = [:]
-            for script in BackupScript.all {
-                let path = script.url.path(percentEncoded: false)
-                guard let data = FileManager.default.contents(atPath: path) else { continue }
-                let source = String(decoding: data, as: UTF8.self)
-                let modified = (try? script.url.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate
-                result[script.id] = ScriptFile(
-                    modified: modified,
-                    lines: source.split(separator: "\n", omittingEmptySubsequences: false).count,
-                    source: source,
-                    executable: !script.relativePath.hasPrefix(".local/bin/") || FileManager.default.isExecutableFile(atPath: path),
-                    mirrored: script.mirrorURL.map { FileManager.default.contents(atPath: $0.path(percentEncoded: false)) == data })
+/// Follow symlinks just as the content read does. Include the inode and change time
+/// so atomic replacements, mode changes and copies preserving mtime invalidate the cache.
+struct FileStamp: Equatable, Sendable {
+    let url: URL
+    let modified: Date
+    let size: off_t
+    let inode: ino_t
+    let changeSeconds: time_t
+    let changeNanoseconds: Int
+    let executable: Bool
+
+    init?(_ url: URL) {
+        let path = url.path(percentEncoded: false)
+        var info = stat()
+        guard stat(path, &info) == 0 else { return nil }
+        self.url = url
+        modified = Date(timeIntervalSince1970: Double(info.st_mtimespec.tv_sec) + Double(info.st_mtimespec.tv_nsec) / 1e9)
+        size = info.st_size
+        inode = info.st_ino
+        changeSeconds = info.st_ctimespec.tv_sec
+        changeNanoseconds = info.st_ctimespec.tv_nsec
+        executable = FileManager.default.isExecutableFile(atPath: path)
+    }
+}
+
+/// Owned by the Schedule view. Keep the previous pair of bytes for each row so
+/// changing just one side never requires opening the other file.
+actor ScriptFileCache {
+    private struct Entry {
+        let original: FileStamp
+        let mirror: FileStamp?
+        let enabled: Bool
+        let data: Data
+        let copy: Data?
+        let file: ScriptFile
+    }
+    private var entries: [String: Entry] = [:]
+    private(set) var contentReads = 0
+
+    private func read(_ stamp: FileStamp) -> Data? {
+        contentReads += 1
+        return try? Data(contentsOf: stamp.url)
+    }
+
+    func readAll(_ scripts: [BackupScript], home: URL, mirror: URL?) -> [String: ScriptFile] {
+        var result: [String: ScriptFile] = [:]
+        for script in scripts {
+            let id = script.relativePath
+            guard let original = FileStamp(home.appending(path: id)) else {
+                entries[id] = nil
+                continue
             }
-            return result
-        }.value
+            let mirrored = mirror.flatMap { FileStamp(Paths.mirrorURL(forHomeRelative: id, in: $0)) }
+            let old = entries[id]
+            if let old, old.original == original, old.mirror == mirrored, old.enabled == (mirror != nil) {
+                result[id] = old.file
+                continue
+            }
+            guard let data = old?.original == original ? old?.data : read(original) else {
+                entries[id] = nil
+                continue
+            }
+            let copy = old?.mirror == mirrored ? old?.copy : mirrored.flatMap(read)
+            let source = String(decoding: data, as: UTF8.self)
+            let file = ScriptFile(
+                modified: original.modified,
+                lines: source.split(separator: "\n", omittingEmptySubsequences: false).count,
+                source: source,
+                executable: !id.hasPrefix(".local/bin/") || original.executable,
+                mirrored: mirror == nil ? nil : copy == data)
+            // Retry a transient read error even if metadata does not change.
+            entries[id] = mirrored != nil && copy == nil ? nil : Entry(
+                original: original, mirror: mirrored, enabled: mirror != nil, data: data, copy: copy, file: file)
+            result[id] = file
+        }
+        return result
     }
 }
 

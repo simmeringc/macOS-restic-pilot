@@ -251,6 +251,65 @@ struct RepositoryRefreshTests {
         }
     }
 
+    @Test func scriptCacheReadsOnlyChangedFiles() async throws {
+        let box = try Fixture()
+        let cache = ScriptFileCache()
+        let script = BackupScript.wrapper
+        let original = box.home.appending(path: script.relativePath)
+        let mirror = box.home.appending(path: "mirror")
+        let copy = Paths.mirrorURL(forHomeRelative: script.relativePath, in: mirror)
+        for url in [original, copy] {
+            try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        }
+        func row() async -> ScriptFile? {
+            await cache.readAll([script], home: box.home, mirror: mirror)[script.id]
+        }
+        #expect(await row() == nil)
+        try Data("one".utf8).write(to: original)
+        #expect(await row()?.mirrored == false)
+        try Data("one".utf8).write(to: copy)
+        #expect(await row()?.mirrored == true)
+        #expect(await row()?.executable == false)
+        #expect(await cache.contentReads == 2)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: original.path)
+        #expect(await row()?.executable == true)
+        #expect(await cache.contentReads == 3)
+        try Data("two".utf8).write(to: copy, options: .atomic)
+        #expect(await row()?.mirrored == false)
+        #expect(await cache.contentReads == 4)
+        try Data("two".utf8).write(to: original, options: .atomic)
+        #expect(await row()?.source == "two")
+        #expect(await row()?.mirrored == true)
+        #expect(await cache.contentReads == 5)
+        try FileManager.default.removeItem(at: copy)
+        #expect(await row()?.mirrored == false)
+        let disabled = await cache.readAll([script], home: box.home, mirror: nil)
+        #expect(disabled[script.id]?.mirrored == nil)
+        try FileManager.default.removeItem(at: original)
+        #expect(await row() == nil)
+    }
+
+    @Test func mirrorTreeScansOnChangesOnly() async throws {
+        let box = try Fixture()
+        let cache = ScheduleView.MirrorCache()
+        let mirror = box.home.appending(path: "mirror")
+        let nested = mirror.appending(path: "home/nested")
+        try FileManager.default.createDirectory(at: nested, withIntermediateDirectories: true)
+        for _ in 0..<3 {
+            #expect(await cache.readMirror(mirror, scope: "one", lastMirror: nil)?.files == 0)
+        }
+        #expect(await cache.scans == 1)
+        try Data().write(to: nested.appending(path: "file"))
+        let run = RunRecord.parseLines("2026-10-01 10:00 OK   config mirror 1 files").first
+        #expect(await cache.readMirror(mirror, scope: "one", lastMirror: run)?.files == 1)
+        try Data("# list\nbrew\n".utf8).write(to: mirror.appending(path: "Brewfile"))
+        #expect(await cache.readMirror(mirror, scope: "one", lastMirror: run)?.brewEntries == 1)
+        _ = await cache.readMirror(mirror, scope: "two", lastMirror: run)
+        #expect(await cache.scans == 4)
+        #expect(await cache.readMirror(box.home, scope: "two", lastMirror: run)?.files == 0)
+        #expect(await cache.readMirror(nil, scope: "two", lastMirror: run) == nil)
+    }
+
     @Test func emptyAndPartialResults() throws {
         let empty = RepoStats(totalSize: 0, totalUncompressedSize: 0, compressionSpaceSaving: 0,
                               totalBlobCount: 0, snapshotsCount: 0)
