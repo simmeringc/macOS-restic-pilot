@@ -139,23 +139,69 @@ enum Format {
     }
 }
 
+// Both layers use the same 18 × 18 canvas as MenuBarCloud.pdf.
+private func statusCloudTransform(in rect: CGRect) -> CGAffineTransform {
+    let side = min(rect.width, rect.height)
+    return CGAffineTransform(translationX: rect.midX - side / 2, y: rect.midY - side / 2)
+        .scaledBy(x: side / 18, y: side / 18)
+}
+
+struct StatusCloudShape: Shape {
+    func path(in rect: CGRect) -> Path {
+        var path = Path()
+        path.move(to: CGPoint(x: 4.148, y: 15.043))
+        path.addCurve(to: CGPoint(x: 0.406, y: 11.547), control1: CGPoint(x: 2.176, y: 15.043), control2: CGPoint(x: 0.539, y: 13.516))
+        path.addCurve(to: CGPoint(x: 3.648, y: 7.586), control1: CGPoint(x: 0.277, y: 9.582), control2: CGPoint(x: 1.691, y: 7.848))
+        path.addCurve(to: CGPoint(x: 8.02, y: 2.953), control1: CGPoint(x: 3.805, y: 5.191), control2: CGPoint(x: 5.641, y: 3.246))
+        path.addCurve(to: CGPoint(x: 13.387, y: 6.387), control1: CGPoint(x: 10.402, y: 2.66), control2: CGPoint(x: 12.652, y: 4.102))
+        path.addCurve(to: CGPoint(x: 17.676, y: 10.758), control1: CGPoint(x: 15.777, y: 6.41), control2: CGPoint(x: 17.699, y: 8.367))
+        path.addCurve(to: CGPoint(x: 13.305, y: 15.043), control1: CGPoint(x: 17.652, y: 13.148), control2: CGPoint(x: 15.695, y: 15.066))
+        path.closeSubpath()
+        return path.applying(statusCloudTransform(in: rect))
+    }
+}
+
+struct StatusCloudArrowShape: Shape {
+    func path(in rect: CGRect) -> Path {
+        var path = Path()
+        path.move(to: CGPoint(x: 8.727, y: 6.301))
+        path.addLine(to: CGPoint(x: 5.73, y: 9.465))
+        path.addLine(to: CGPoint(x: 7.727, y: 9.465))
+        path.addLine(to: CGPoint(x: 7.727, y: 12.547))
+        path.addLine(to: CGPoint(x: 9.723, y: 12.547))
+        path.addLine(to: CGPoint(x: 9.723, y: 9.465))
+        path.addLine(to: CGPoint(x: 11.719, y: 9.465))
+        path.closeSubpath()
+        return path.applying(statusCloudTransform(in: rect))
+    }
+}
+
 /// The cloud glyph tinted by health, for the panel header and the Overview.
 struct StatusCloud: View {
     let health: BackupModel.Health
     let height: CGFloat
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         Group {
-            if let mask = MenuBarIcon.mask {
-                Image(nsImage: mask).resizable().renderingMode(.template).aspectRatio(contentMode: .fit)
+            if health == .running && !reduceMotion {
+                cloud.phaseAnimator([false, true]) { content, pulsing in
+                    content.scaleEffect(pulsing ? 0.92 : 1)
+                } animation: { _ in .easeInOut(duration: 0.9) }
             } else {
-                Image(systemName: health.symbol).resizable().aspectRatio(contentMode: .fit)
+                cloud
             }
         }
-        .frame(height: height)
-        .foregroundStyle(health.tint)
-        .symbolEffect(.pulse, isActive: health == .running)
+        .accessibilityElement(children: .ignore)
         .accessibilityLabel(health.title)
+    }
+
+    private var cloud: some View {
+        ZStack {
+            StatusCloudShape().fill(health.tint)
+            StatusCloudArrowShape().fill(.white)
+        }
+        .frame(width: height, height: height)
     }
 }
 

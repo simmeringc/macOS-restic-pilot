@@ -1,9 +1,58 @@
 import AppKit
+import SwiftUI
 import Testing
 @testable import BackupMonitor
 
 @Suite struct MenuBarPlacementTests {
     private let states: [BackupModel.Health] = [.healthy, .running, .warning, .late, .failing, .unknown]
+
+    @Test func statusCloudContainsSolidUpArrow() {
+        let frame = CGRect(x: 0, y: 0, width: 18, height: 18)
+        let cloud = StatusCloudShape().path(in: frame)
+        let arrow = StatusCloudArrowShape().path(in: frame)
+        #expect(!cloud.isEmpty)
+        #expect(!arrow.isEmpty)
+        let outer = cloud.boundingRect
+        let inner = arrow.boundingRect
+        #expect(frame.contains(outer))
+        #expect(outer.minX < inner.minX && inner.maxX < outer.maxX)
+        #expect(outer.minY < inner.minY && inner.maxY < outer.maxY)
+        #expect(cloud.contains(CGPoint(x: 9, y: 9)))
+        #expect(arrow.contains(CGPoint(x: 9, y: 7)))
+        #expect(arrow.contains(CGPoint(x: 7, y: 9)))
+        #expect(!arrow.contains(CGPoint(x: 7, y: 11)))
+        #expect(arrow.contains(CGPoint(x: 9, y: 11)))
+    }
+
+    @Test func statusCloudScalesBothLayersWithoutStretching() {
+        let original = CGRect(x: 0, y: 0, width: 18, height: 18)
+        for side: CGFloat in [29, 44] {
+            let frame = CGRect(x: 3, y: 5, width: side + 8, height: side)
+            let square = frame.insetBy(dx: 4, dy: 0)
+            for shape: any Shape in [StatusCloudShape(), StatusCloudArrowShape()] {
+                let base = shape.path(in: original).boundingRect
+                let scaled = shape.path(in: frame).boundingRect
+                #expect(square.contains(scaled))
+                #expect(abs(scaled.minX - (square.minX + base.minX * side / 18)) < 0.001)
+                #expect(abs(scaled.minY - (square.minY + base.minY * side / 18)) < 0.001)
+                #expect(abs(scaled.width - base.width * side / 18) < 0.001)
+                #expect(abs(scaled.height - base.height * side / 18) < 0.001)
+            }
+        }
+    }
+
+    @MainActor @Test func statusCloudArrowRendersOpaqueWhiteInBothAppearances() throws {
+        for scheme in [ColorScheme.light, .dark] {
+            let renderer = ImageRenderer(content: StatusCloud(health: .healthy, height: 18)
+                .environment(\.colorScheme, scheme))
+            renderer.scale = 2
+            let bitmap = NSBitmapImageRep(cgImage: try #require(renderer.cgImage))
+            #expect(bitmap.pixelsWide == 36 && bitmap.pixelsHigh == 36)
+            let arrow = try #require(bitmap.colorAt(x: 17, y: 22)?.usingColorSpace(.sRGB))
+            #expect(arrow.alphaComponent == 1)
+            #expect(arrow.redComponent > 0.99 && arrow.greenComponent > 0.99 && arrow.blueComponent > 0.99)
+        }
+    }
 
     @MainActor @Test func allStatusIconsDifferWithoutColor() throws {
         var shapes = Set<[Bool]>()
@@ -36,6 +85,16 @@ import Testing
                 else { #expect(tip.hasPrefix(idle)) }
             }
         }
+    }
+
+    @Test func tooltipPrioritizesCurrentPhaseOverPreviousSuccess() {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let phase = CurrentPhase(phase: .check, startedAt: now)
+        let previous = now.addingTimeInterval(-3600)
+        #expect(MenuBarController.tooltip(health: .running, phase: phase, lastSuccess: previous, now: now)
+            == "Restic Pilot — Backing up: Checking repository integrity")
+        #expect(MenuBarController.tooltip(health: .warning, phase: phase, lastSuccess: previous, now: now)
+            == "Restic Pilot — Backup needs attention · Checking repository integrity")
     }
 
     @Test func shortPanelUsesTheSameLimitAsTheWindow() {
