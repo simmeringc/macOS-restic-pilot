@@ -160,13 +160,45 @@ import Testing
     @Test func matchesSpecificScriptLabels() throws {
         let dir = try temporaryDirectory()
         defer { try? FileManager.default.removeItem(at: dir) }
-        let labels = ["config mirror", "forget", "prune", "forget+prune", "check", "restore test", "restore", "unlock"]
+        let labels = ["config mirror", "forget", "prune", "forget+prune", "check", "restore test", "unlock"]
         let log = labels.map { "===== 2026-09-12 10:15:12 \($0)\noutput" }.joined(separator: "\n")
         try log.write(to: dir.appending(path: "restic-2026-09.log"), atomically: true, encoding: .utf8)
         for label in labels {
             let event = try run(label == "unlock" ? "INFO unlock  removed 1 stale lock" : "FAIL \(label)")
             #expect(ActivityLogInspector.inspect(run: event, in: dir)?.header == "===== 2026-09-12 10:15:12 \(label)")
         }
+        let restore = try run("FAIL restore 1 item from c3b67e1c to ~/Downloads/x  \"disk full\"")
+        let watchdog = try run("WARN no successful backup for 4h (last: Tue 10-07 14:00)")
+        #expect(ActivityLogInspector.label(for: restore) == nil)
+        #expect(ActivityLogInspector.label(for: watchdog) == nil)
+    }
+
+    @Test func matchesLongDurationlessFailuresAndSlowMirrorBackups() throws {
+        let dir = try temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let log = """
+            ===== 2026-09-12 08:30:00 check
+            old check
+            ===== 2026-09-12 09:40:00 check
+            long check error
+            ===== 2026-09-12 09:50:00 prune
+            long prune error
+            ===== 2026-09-12 10:09:15 backup
+            unrelated previous backup
+            ===== 2026-09-12 10:10:02 config mirror
+            mirror output
+            ===== 2026-09-12 10:12:30 backup
+            {"message_type":"error","item":"/Users/fixture/file.txt","error":{"message":"permission denied"}}
+            """
+        try log.write(to: dir.appending(path: "restic-2026-09.log"), atomically: true, encoding: .utf8)
+        let failedCheck = try run(#"FAIL check 5%  "data error""#, at: "2026-09-12 10:15")
+        let failedPrune = try run(#"FAIL prune  "repository locked""#, at: "2026-09-12 10:15")
+        let slowMirrorBackup = try run("WARN snapshot 01234567  300s", at: "2026-09-12 10:15")
+        #expect(ActivityLogInspector.inspect(run: failedCheck, in: dir)?.header == "===== 2026-09-12 09:40:00 check")
+        #expect(ActivityLogInspector.inspect(run: failedPrune, in: dir)?.header == "===== 2026-09-12 09:50:00 prune")
+        let backupSection = try #require(ActivityLogInspector.inspect(run: slowMirrorBackup, in: dir))
+        #expect(backupSection.header == "===== 2026-09-12 10:12:30 backup")
+        #expect(backupSection.unreadable == ["~/file.txt — permission denied"])
     }
 
     @Test func redactsPathsAndURLs() {

@@ -95,8 +95,6 @@ enum ActivityLogInspector {
         case .cleanup: return run.detail.split(separator: " ").first.map(String.init)
         case .check: return "check"
         case .restoreTest: return "restore test"
-        case .restore: return "restore"
-        case .watchdog: return "watchdog"
         case .other where run.detail == "unlock" || run.detail.hasPrefix("unlock "): return "unlock"
         default: return nil
         }
@@ -118,20 +116,32 @@ enum ActivityLogInspector {
         for month in months {
             let file = logDir.appending(path: "restic-\(formatter.string(from: month).prefix(7)).log")
             guard !Task.isCancelled, let data = try? Data(contentsOf: file, options: .mappedIfSafe),
-                  let match = section(in: data, label: label, start: start, finish: run.date, formatter: formatter)
+                  let match = section(in: data, label: label, start: start, finish: run.date,
+                                      hasDuration: run.duration != nil, formatter: formatter)
             else { continue }
             return extract(data[match], file: file)
         }
         return nil
     }
 
+    /// Lookback window for steps whose status.log line carries no duration (e.g. failed check/prune/restore test).
+    private static func lookback(for label: String) -> TimeInterval {
+        switch label {
+        case "check": 4 * 3600
+        case "forget", "prune", "forget+prune", "restore test", "config mirror": 2 * 3600
+        default: 90
+        }
+    }
+
     // Scan only header lines, without decoding a month of restic output into strings.
     private static func section(in data: Data, label: String, start: Date, finish: Date,
-                                formatter: DateFormatter) -> Range<Int>? {
+                                hasDuration: Bool, formatter: DateFormatter) -> Range<Int>? {
         let marker = Data("===== ".utf8)
+        let windowStart = hasDuration ? start.addingTimeInterval(-5) : finish.addingTimeInterval(-lookback(for: label))
+        let windowEnd = finish.addingTimeInterval(60)
         var cursor = data.startIndex
         var best: Range<Int>?
-        var distance: TimeInterval = 90 // status.log truncates seconds and backup duration includes mirroring
+        var bestScore = TimeInterval.greatestFiniteMagnitude
         var afterUnlock = false
         while cursor < data.endIndex, let markerRange = data.range(of: marker, in: cursor..<data.endIndex) {
             if Task.isCancelled { return nil }
@@ -147,11 +157,12 @@ enum ActivityLogInspector {
             // A lock recovery writes backup → unlock → backup. The result describes the retry.
             let retry = afterUnlock && name == "backup"
             afterUnlock = label == "backup" && followsMatch && name == "unlock"
-            guard name == label, date.timeIntervalSince(finish) < 60 else { continue }
-            let delta = abs(date.timeIntervalSince(start))
-            if delta <= distance || retry {
+            guard name == label, date < windowEnd else { continue }
+            guard retry || date >= windowStart else { continue }
+            let score = hasDuration ? abs(date.timeIntervalSince(start)) : windowEnd.timeIntervalSince(date)
+            if retry || score <= bestScore {
                 best = offset..<data.endIndex
-                distance = retry ? 0 : delta
+                bestScore = retry ? 0 : score
             }
         }
         return best
