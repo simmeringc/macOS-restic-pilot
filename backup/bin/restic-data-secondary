@@ -1,0 +1,197 @@
+#!/bin/zsh -f
+# On-demand local backups. No scheduled job, primary wrapper or retention commands.
+setopt err_exit pipe_fail
+umask 077
+export PATH=/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin
+
+die() { print -ru2 -- "$*"; exit 1; }
+usage='Usage: restic-data-secondary [backup] [--dry-run] | status | init | snapshots | --help'
+action=${1:-backup}
+dry=()
+case $action in
+  --help|-h) print -r -- "$usage"; exit 0 ;;
+  --dry-run) action=backup ;;
+  backup|status|init|snapshots) if (( $# )); then shift; fi ;;
+  *) die "$usage" ;;
+esac
+if [[ $action == backup && $1 == --dry-run ]]; then dry=(--dry-run); shift; fi
+(( $# == 0 )) || die "$usage"
+
+# Parse only plain assignments. Neither file can execute code or change the other
+# file's settings, even if it contains a misplaced key.
+safe_file() {
+  local file=$1 perms
+  [[ -f $file && -r $file && -O $file ]] || return 1
+  perms=$(stat -L -f %Lp "$file") || return 1
+  (( (8#$perms & $2) == 0 ))
+}
+typeset -A primary secondary
+read_settings() {
+  local file=$1 key value entry
+  local blank='^[[:space:]]*(#|$)'
+  local assignment=$'^[[:space:]]*([A-Z_][A-Z0-9_]*)=("([^"]*)"|\'([^\']*)\'|([^[:space:]"\']*))[[:space:]]*(#.*)?$'
+  safe_file "$file" 8#022 || die "Unsafe or unreadable ${file:t}. Use a file you own with mode 0600."
+  while IFS= read -r entry || [[ -n $entry ]]; do
+    [[ $entry =~ $blank ]] && continue
+    [[ $entry =~ $assignment ]] || die "Expected plain assignments in ${file:t}."
+    key=$match[1]
+    value=$match[3]$match[4]$match[5]
+    if [[ $match[2] != \'* ]]; then
+      value=${value//'${HOME}'/$HOME}
+      value=${value//'$HOME'/$HOME}
+      if [[ $value == '~' || $value == '~/'* ]]; then value="$HOME${value[2,-1]}"; fi
+    fi
+    if [[ $2 == primary ]]; then
+      primary[$key]=$value
+    else
+      [[ $key == SECONDARY_* ]] || die "Unexpected key in secondary-config."
+      secondary[$key]=$value
+    fi
+  done < "$file"
+}
+
+dir=${BACKUP_MONITOR_CONFIG_DIR:-$HOME/.config/backup-monitor}
+if [[ -e $dir/config || -L $dir/config ]]; then read_settings "$dir/config" primary; fi
+read_settings "$dir/secondary-config" secondary
+enabled=${secondary[SECONDARY_ENABLED]:-no}
+repo=$secondary[SECONDARY_REPOSITORY]
+mount_root=$secondary[SECONDARY_MOUNT_PATH]
+host_name=${secondary[SECONDARY_HOST]:-${primary[RESTIC_HOST]:-${HOST%%.*}}}
+binary=${secondary[SECONDARY_RESTIC_BIN]:-${primary[RESTIC_BIN]:-/opt/homebrew/bin/restic}}
+password_file=$secondary[SECONDARY_PASSWORD_FILE]
+service=${secondary[SECONDARY_KEYCHAIN_REPO_PASSWORD]:-restic-data-secondary-repo}
+paths_file=${secondary[SECONDARY_PATHS_FILE]:-$dir/backup-paths}
+excludes=${secondary[SECONDARY_EXCLUDES]:-$dir/excludes}
+[[ $enabled == yes || $enabled == no ]] || die "SECONDARY_ENABLED must be yes or no."
+[[ $repo == /* ]] || die "Choose a local repository path for the secondary archive."
+[[ -z $mount_root || $mount_root == /* ]] || die "Choose a local mount path."
+[[ $paths_file == /* && $excludes == /* ]] || die "Use absolute paths for backup paths and excludes."
+same_file() { [[ -n $2 && ( ${1:A} == ${2:A} || $1 -ef $2 ) ]]; }
+if same_file "$repo" "${primary[RESTIC_REPOSITORY]#local:}"; then die "Choose a different repository from the primary."; fi
+if [[ -n $password_file ]]; then
+  [[ $password_file == /* ]] || die "Choose a local password file."
+  if same_file "$password_file" "$primary[RESTIC_PASSWORD_FILE]"; then die "Choose a separate password file."; fi
+  [[ ${password_file:A} != "${repo:A}"/* ]] || die "Keep the password file outside the archive."
+else
+  [[ $service =~ '^[a-zA-Z0-9_.-]+$' ]] || die "Invalid secondary Keychain service."
+  [[ $service != ${primary[KEYCHAIN_REPO_PASSWORD]:-restic-data-repo} &&
+     $service != ${primary[KEYCHAIN_B2_KEY_ID]:-restic-data-b2-id} &&
+     $service != ${primary[KEYCHAIN_B2_KEY]:-restic-data-b2-key} ]] || die "Choose a separate Keychain item from the primary."
+fi
+
+scope=$(printf '%s\0%s' "$repo" "$host_name" | shasum -a 256)
+scope=${scope%% *}
+[[ -z $BM_EXPECTED_SECONDARY_SCOPE || $scope == "$BM_EXPECTED_SECONDARY_SCOPE" ]] || die "Archive settings changed. Check the mount again."
+state="$HOME/Library/Logs/restic-data"
+logdir="$state/secondary-$scope"
+lock="$state/.running-secondary"
+events="$logdir/status.log"
+full="$logdir/restic-$(date +%Y-%m).log"
+line() { print -r -- "$(date '+%Y-%m-%d %H:%M') $*" >> "$events"; }
+fail() { line "FAIL $*"; die "$@"; }
+
+# A leftover folder under /Volumes on the startup disk is not a mounted drive.
+# Check the repository as well as any explicit mount hint.
+available() {
+  local root=$1 volume device parent
+  [[ -d $root && -r $root && -w $root && -x $root ]] || return 1
+  if [[ ${root:A} == /Volumes/* ]]; then
+    volume=${root:A:h3}
+    device=$(stat -L -f %d "$volume") || return 1
+    parent=$(stat -L -f %d /Volumes) || return 1
+    [[ $device != $parent ]] || return 1
+  fi
+}
+target=${repo:A}
+inferred=${target:h}
+if [[ $target == /Volumes/* ]]; then inferred=${target:h3}; fi
+mounted=no
+if available "$inferred" && { [[ -z $mount_root ]] || available "$mount_root"; }; then mounted=yes; fi
+if [[ $action == status ]]; then
+  if [[ $mounted == no ]]; then print 'Drive unmounted'
+  elif [[ $enabled != yes ]]; then print 'Secondary archive disabled'
+  elif [[ -n $password_file ]] && ! safe_file "$password_file" 8#077; then die "Use a readable password file you own with mode 0600."
+  elif [[ ! -f $repo/config ]]; then print 'Mounted, repository not initialized'
+  else print 'Ready'; fi
+  if [[ -f $events ]]; then tail -1 "$events"; fi
+  exit 0
+fi
+[[ $enabled == yes ]] || die "Enable the secondary archive first."
+for item in "$logdir" "$lock" "$events" "$full" "$logdir"/last-{start,finish,success}; do
+  [[ ! -L $item ]] || die "Unsafe secondary state path."
+done
+mkdir -p "$logdir"
+zmodload zsh/system
+: >> "$lock"
+zsystem flock -t 0 -e -f lock_fd "$lock" || die "A secondary archive operation is already running."
+if [[ $mounted == no ]]; then
+  line "SKIP secondary destination not mounted"
+  print -r -- "Secondary destination not mounted. Connect the drive and try again."
+  if [[ $action == backup ]]; then exit 0; fi
+  exit 1
+fi
+[[ $binary == /* && -f $binary && -x $binary ]] || fail "Check the restic executable."
+unset RESTIC_REPOSITORY_FILE RESTIC_PASSWORD RESTIC_PASSWORD_COMMAND RESTIC_PASSWORD_FILE
+export RESTIC_REPOSITORY="$repo"
+if [[ -n $password_file ]]; then
+  safe_file "$password_file" 8#077 || fail "Use a readable password file you own with mode 0600."
+  export RESTIC_PASSWORD_FILE="$password_file"
+else
+  export RESTIC_PASSWORD_COMMAND="/usr/bin/security find-generic-password -s $service -w"
+fi
+
+if [[ $action == init ]]; then
+  [[ ! -e $repo/config ]] || fail "This repository is already initialized."
+  "$binary" init >> "$full" 2>&1 || fail "Initialization failed. See ${full:t}."
+  line "INFO secondary repository initialized"
+  print "Local archive initialized."
+  exit 0
+fi
+[[ -f $repo/config ]] || fail "Initialize the local repository first."
+if [[ $action == snapshots ]]; then
+  exec "$binary" snapshots --json --no-lock
+fi
+
+[[ -f $excludes && -r $excludes ]] || fail "The excludes file is missing or unreadable."
+[[ -f $paths_file && -r $paths_file ]] || fail "The backup paths file is missing or unreadable."
+folders=()
+while IFS= read -r entry || [[ -n $entry ]]; do
+  [[ -z $entry || $entry == \#* ]] && continue
+  [[ $entry != /* && /$entry/ != */../* ]] || fail "Use backup folders relative to home."
+  if [[ $entry == . ]]; then folders+=("$HOME"); else folders+=("$HOME/$entry"); fi
+done < "$paths_file"
+(( $#folders )) || fail "No folders listed for backup."
+
+# A local repository may itself be inside a selected folder. Exclude its
+# contents, credentials and active logs even when backing up the whole home.
+args=(--host "$host_name" --group-by host --exclude-caches --exclude-cloud-files --exclude-file "$excludes" --json)
+for item in "$repo" "$password_file" "$logdir"; do
+  [[ -n $item ]] || continue
+  args+=(--exclude "${(b)item}" --exclude "${(b)item:A}")
+done
+if (( $#dry )); then
+  line "INFO dry-run started"
+else
+  date +%s > "$logdir/last-start"
+  trap 'date +%s > "$logdir/last-finish"' EXIT
+  line "START secondary backup $#folders folder(s)"
+fi
+rc=0
+output=$("$binary" backup "${args[@]}" "${dry[@]}" -- "${folders[@]}" 2>> "$full") || rc=$?
+print -r -- "$output" >> "$full"
+if (( rc != 0 && rc != 3 )); then fail "Backup exited $rc. See ${full:t}."; fi
+summary=$(print -r -- "$output" | /usr/bin/jq -ce 'select(.message_type == "summary")') || fail "Missing backup summary."
+if (( $#dry )); then
+  (( rc == 0 )) || fail "Dry run incomplete. See ${full:t}."
+  line "INFO dry-run complete"
+  print "Dry run complete. No snapshot saved."
+  exit 0
+fi
+id=$(print -r -- "$summary" | /usr/bin/jq -er '.snapshot_id | select(test("^[a-f0-9]{64}$")) | .[:8]') || fail "No snapshot ID returned."
+if (( rc == 3 )); then
+  line "WARN snapshot $id incomplete"
+  die "Snapshot $id is incomplete. See ${full:t}."
+fi
+date +%s > "$logdir/last-success"
+line "OK snapshot $id"
+print -r -- "Saved snapshot $id."
