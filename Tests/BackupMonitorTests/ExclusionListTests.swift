@@ -308,4 +308,78 @@ import Testing
         empty.move(-1)
         #expect(empty.current == nil)
     }
+
+    @Test func anchoredRulesSurviveWalkTruncationAndRespectOverrides() throws {
+        let root = try temporaryRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let fm = FileManager.default
+        for i in 0..<25 {
+            try fm.createDirectory(at: root.appending(path: "big/sub\(i)"), withIntermediateDirectories: true)
+            try Data().write(to: root.appending(path: "big/sub\(i)/file.txt"))
+        }
+        try fm.createDirectory(at: root.appending(path: ".Trash"), withIntermediateDirectories: true)
+        try fm.createDirectory(at: root.appending(path: "Library/Logs"), withIntermediateDirectories: true)
+        try Data().write(to: root.appending(path: "Library/Logs/app.log"))
+        try Data().write(to: root.appending(path: "Library/Logs/keep.log"))
+        try fm.createDirectory(at: root.appending(path: "Library/Containers/com.app/Caches"), withIntermediateDirectories: true)
+        let text = """
+        # Skipped: trash
+        $HOME/.Trash
+
+        # Skipped: logs
+        $HOME/Library/Logs/*
+        !$HOME/Library/Logs/keep.log
+
+        # Skipped: containers
+        $HOME/Library/Containers
+
+        # Skipped: nested cache
+        $HOME/Library/Containers/*/Caches
+        """
+        let rules = ExcludeRules(text: text, home: root.path)
+        let result = ExclusionCounter.count(rules: rules, roots: [root], limit: 10)
+        #expect(result.truncated)
+        #expect(result.counts[0] == 1)
+        #expect(result.counts[1] == 1)
+        #expect(result.counts[2] == 1)
+        #expect(result.counts[3] == nil) // parent Library/Containers is already excluded
+        let full = ExclusionCounter.count(rules: rules, roots: [root])
+        #expect(!full.truncated)
+        #expect(full.counts[0] == 1) // Pass 2 never double-counts Pass 1 hits
+        #expect(full.counts[1] == 1)
+        #expect(full.counts[2] == 1)
+        #expect(full.counts[3] == nil)
+    }
+
+    @Test func breadthFirstWalkReachesEveryTopLevelFolderBeforeDeepSubtrees() throws {
+        let root = try temporaryRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let fm = FileManager.default
+        var deep = root.appending(path: "alpha")
+        for i in 0..<20 {
+            deep = deep.appending(path: "d\(i)")
+            try fm.createDirectory(at: deep, withIntermediateDirectories: true)
+            try Data().write(to: deep.appending(path: "f.txt"))
+        }
+        try fm.createDirectory(at: root.appending(path: "zeta"), withIntermediateDirectories: true)
+        try Data().write(to: root.appending(path: "zeta/hit.tmp"))
+        let rules = ExcludeRules(text: "# Skipped: temp\n*.tmp\n", home: root.path)
+        let result = ExclusionCounter.count(rules: rules, roots: [root], limit: 15)
+        #expect(result.truncated)
+        #expect(result.counts[0] == 1)
+        let expected = ExcludeRules.highlightKey(root.appending(path: "zeta/hit.tmp").path(percentEncoded: false))
+        #expect(result.skipped[0] == [expected])
+    }
+
+    @Test func mergingLoadedMatchesSupplementsTruncatedResultsWithoutDuplicates() {
+        var base = ExclusionCounter.Result()
+        base.record("/fixture/a/x", group: 0, pathLimit: 100)
+        var extra = ExclusionCounter.Result()
+        extra.record("/fixture/a/x", group: 0, pathLimit: 100)
+        extra.record("/fixture/b/y", group: 0, pathLimit: 100)
+        base.merge(extra, group: 0, pathLimit: 100)
+        #expect(base.counts[0] == 2)
+        #expect(base.skipped[0] == ["/fixture/a/x", "/fixture/b/y"])
+        #expect(base.holders[0]?.contains("/fixture/b") == true)
+    }
 }

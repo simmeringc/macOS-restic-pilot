@@ -465,7 +465,8 @@ struct CoverageView: View {
     @State private var showingImportant = true
     @State private var inspectVersion = UUID()
     @State private var selectedExclusion: Int?
-    @State private var loadedMatches = ExclusionCounter.Result()
+    @State private var activeMatches = ExclusionCounter.Result()
+    @State private var revealNonce = UUID()
     @State private var checkRequest: CoverageCheck.Request?
     @State private var verifiedSnapshot: String?
     @State private var matches = ExclusionMatches()
@@ -519,6 +520,7 @@ struct CoverageView: View {
             if selectedExclusion != nil {
                 mode = "All"
                 query = ""
+                revealNonce = UUID()
             }
             selectMatches()
             scanIfNeeded()
@@ -596,10 +598,14 @@ struct CoverageView: View {
                     .id(row.id)
             }
             .listStyle(.inset(alternatesRowBackgrounds: true))
-            .task(id: RevealID(generation: generation, path: matches.current)) {
+            .task(id: RevealID(generation: generation, path: matches.current, nonce: revealNonce)) {
                 guard let target = await reveal(), !Task.isCancelled else { return }
-                await Task.yield()
-                if !Task.isCancelled { proxy.scrollTo(target, anchor: .center) }
+                // Wait for SwiftUI's List to commit newly expanded rows before scrolling.
+                try? await Task.sleep(for: .milliseconds(50))
+                guard !Task.isCancelled else { return }
+                withAnimation(.easeInOut(duration: 0.18)) {
+                    proxy.scrollTo(target, anchor: .center)
+                }
             }
         }
     }
@@ -607,6 +613,7 @@ struct CoverageView: View {
     private struct RevealID: Equatable {
         let generation: UUID
         let path: String?
+        let nonce: UUID
     }
 
     private struct TreeInputID: Hashable {
@@ -662,8 +669,12 @@ struct CoverageView: View {
         query = ""
         ruleQuery = ""
         showingExclusions = true
-        // Re-inspecting a cancelled selection does not fire onChange.
-        if selectedExclusion == item.groupID { scanIfNeeded() }
+        // Re-inspecting an existing selection does not fire onChange.
+        if selectedExclusion == item.groupID {
+            revealNonce = UUID()
+            selectMatches(keepingCurrent: true)
+            scanIfNeeded()
+        }
         selectedExclusion = item.groupID
         inspectVersion = UUID()
         // Only the Library callouts sit below the top level. Materialize that one folder
@@ -690,7 +701,9 @@ struct CoverageView: View {
                         } else if countEntry == nil {
                             Button("Count Items", action: count).disabled(!canCount)
                         } else if matches.current == nil {
-                            Text(group.partial ? "No known matches" : "No matches found")
+                            Label(group.partial ? "No matches found in the scanned folders" : "No matching files or folders on disk",
+                                  systemImage: "info.circle")
+                                .foregroundStyle(.secondary)
                         }
                         Button("Clear") { self.selectedExclusion = nil }
                     }.layoutPriority(1)
@@ -701,8 +714,8 @@ struct CoverageView: View {
                         Text("\(matches.index + 1) of \(matches.paths.count)").monospacedDigit()
                             .accessibilityLabel("Match \(matches.index + 1) of \(matches.paths.count)")
                         HStack(spacing: 4) {
-                            Button("Previous match") { matches.move(-1) }
-                            Button("Next match") { matches.move(1) }
+                            Button("Previous match") { matches.move(-1); revealNonce = UUID() }
+                            Button("Next match") { matches.move(1); revealNonce = UUID() }
                         }.disabled(matches.paths.count < 2)
                     }
                     if revealError { Text("Path unavailable. Recount to refresh.").foregroundStyle(.secondary) }
@@ -716,25 +729,31 @@ struct CoverageView: View {
     private func selectMatches(keepingCurrent: Bool = false) {
         revealError = false
         let current = keepingCurrent ? matches.current : nil
-        loadedMatches = ExclusionCounter.Result()
+        activeMatches = ExclusionCounter.Result()
         guard let group = groups.first(where: { $0.id == selectedExclusion }) else {
             matches = ExclusionMatches()
             return
         }
-        if countEntry == nil, let tree {
-            loadedMatches = group.loadedMatches(tree: tree, loaded: loaded)
+        var merged = countEntry?.result ?? ExclusionCounter.Result()
+        if let tree {
+            merged.merge(group.loadedMatches(tree: tree, loaded: loaded), group: group.id, pathLimit: ExclusionCounter.pathLimit)
         }
-        let result = countEntry?.result ?? loadedMatches
-        matches = ExclusionMatches(result.skipped[group.id] ?? [])
+        if countEntry == nil, let settings, rules.problem == nil, !settings.roots.isEmpty {
+            merged.merge(ExclusionCounter.anchoredMatches(rules: rules, roots: settings.roots, groupID: group.id),
+                         group: group.id, pathLimit: ExclusionCounter.pathLimit)
+        }
+        activeMatches = merged
+        matches = ExclusionMatches(merged.skipped[group.id] ?? [])
         if let current, let index = matches.paths.firstIndex(of: current) { matches.index = index }
     }
 
     private func reveal() async -> String? {
         revealError = false
         guard let tree, matches.current != nil else { return nil }
-        let route = matches.route(home: Paths.home)
+        let route = matches.route(home: settings?.home ?? Paths.home)
         mode = "All"
         query = ""
+        collapsed.removeAll()
         var node = tree
         for id in route.dropFirst() {
             expanded.insert(node.id)
@@ -748,12 +767,11 @@ struct CoverageView: View {
 
     private func highlight(of node: BackupTreeNode) -> RowHighlight? {
         guard let selected = selectedExclusion else { return nil }
-        let result = countEntry?.result ?? loadedMatches
         if let children = node.fixedChildren {
             return children.contains { highlight(of: $0) != nil } ? .contains : nil
         }
         guard let key = node.key else { return nil }
-        return RowHighlight.of(key: key, skipped: result.skipped[selected], holders: result.holders[selected])
+        return RowHighlight.of(key: key, skipped: activeMatches.skipped[selected], holders: activeMatches.holders[selected])
     }
 
     private func refreshSettings() {
@@ -787,7 +805,7 @@ struct CoverageView: View {
             ExclusionCounter.Cache.shared.store(result, for: settings)
             countEntry = ExclusionCounter.Cache.shared.lookup(settings)
             groups = result.applying(to: rules.groups)
-            selectMatches()
+            selectMatches(keepingCurrent: true)
         }
     }
 
@@ -810,7 +828,7 @@ struct CoverageView: View {
         loading.remove(node.id)
         if loaded[node.id] == nil { nestedVerified += children.count { $0.state == .verified } }
         loaded[node.id] = children
-        if selectedExclusion != nil, countEntry == nil, children.contains(where: { $0.exclusionRule != nil }) {
+        if selectedExclusion != nil, children.contains(where: { $0.exclusionRule != nil }) {
             selectMatches(keepingCurrent: true)
         }
         return children
@@ -830,7 +848,7 @@ struct CoverageView: View {
         loaded = [:]
         nestedVerified = 0
         loading = []
-        if selectedExclusion != nil, countEntry == nil { selectMatches() }
+        if selectedExclusion != nil { selectMatches(keepingCurrent: true) }
         var queue = tree?.fixedChildren ?? []
         while let node = queue.popLast(), !Task.isCancelled {
             guard expanded.contains(node.id) else { continue }
@@ -976,6 +994,11 @@ private struct CoverageRow: View {
         .padding(.vertical, 2)
         .background(highlight == .skipped ? Color.accentColor.opacity(0.22) : (highlight == .contains ? Color.accentColor.opacity(0.12) : Color.clear),
                     in: .rect(cornerRadius: 4))
+        .overlay {
+            if current {
+                RoundedRectangle(cornerRadius: 4).stroke(Color.accentColor.opacity(0.65), lineWidth: 1)
+            }
+        }
         .contentShape(Rectangle())
         .onTapGesture { if node.isExpandable { toggle() } }
         .accessibilityElement(children: .combine)
@@ -1406,12 +1429,14 @@ private struct ExclusionsSection: View {
                     Text("\(group.patterns.count) pattern\(group.patterns.count == 1 ? "" : "s")")
                         .font(.callout).foregroundStyle(.secondary).frame(minHeight: 24)
                 }.frame(maxWidth: .infinity, alignment: .leading)
+                let emptyConfirmed = entry != nil && group.matches == 0 && !group.partial
                 Button { selected = active ? nil : group.id } label: {
                     Label(active ? "Highlighting" : "Highlight", systemImage: "scope")
                 }
                 .buttonStyle(CoveragePill(active: active)).fixedSize()
-                .disabled(!available && !active)
-                .help(active ? "Clear highlight" : "Highlight matches and reveal the first one.")
+                .disabled((!available || emptyConfirmed) && !active)
+                .help(emptyConfirmed ? "No matching files or folders found on disk"
+                      : (active ? "Clear highlight" : "Highlight matches and reveal the first one."))
             }
         }
         .padding(10)
