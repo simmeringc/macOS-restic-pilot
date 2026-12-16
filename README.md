@@ -67,7 +67,7 @@ make app
 3. **Pick folders and schedule.** Protect your home folder or chosen subfolders, review [what is skipped](#what-is-skipped), and choose backup interval, retention, watchdog threshold, and monthly check size.
 4. **Grant Full Disk Access** to restic using the path shown in setup, then click **Set Up**.
 
-Adjust folders, timing, or weekly compaction (`PRUNE_INTERVAL_DAYS`) anytime under **Schedule → Setup → Edit Backup Settings…**.
+Adjust folders, skip rules, timing, retention, or weekly compaction (`PRUNE_INTERVAL_DAYS`) anytime in **Settings**.
 
 ### Command-line install
 
@@ -88,10 +88,10 @@ Useful installer flags: `backup/install.sh status`, `--dry-run`, `--no-first-run
 - **Activity:** Date-filtered run log with a clearable date chip (kept independent of **Unresolved**), incident-specific remediation buttons, **Open in log** (matching `restic-YYYY-MM.log` section and full unreadable-file list), and **Copy redacted details**.
 - **Storage:** Opens immediately from daily cached stats (`stats-cache.json`) with on-demand **Recalculate storage**, outlier-aware 30-day projections, B2 cap estimates, and **What drove storage growth?** folder attribution separating logical changes from compressed uploads.
 - **Snapshots and Restore:** Browse any snapshot, **Restore this version**, or **Restore before deletion** directly from snapshot diffs; run fast, cancellable batched searches with deleted-item priority; Quick Look files; queue large multi-item recoveries in the resumable **Restore Queue**; or open the private local SQLite **Local Index** (also available from Finder via **Services → Show Backup History in Restic Pilot**).
-- **Coverage:** Two-pane layout pairing the folder tree with a toggleable **Exclusions** inspector, four plain-language states (**Verified in snapshot**, **Included by settings**, **Changes pending**, **Excluded or unverified**), a drag-and-drop **Check in Snapshot** dropzone, an **Important exclusions** callout, and on-demand cached exclusion counting with prev/next match jump.
-- **Schedule:** Live `launchd` job status, script/permission health, retention and compaction summary, config mirror status, and an optional on-demand **Secondary local archive** (`secondary-config`) for encrypted local/external drive snapshots.
+- **Coverage:** Two-pane layout pairing the folder tree with a searchable, toggleable **Exclusions** inspector, four plain-language states (**Verified in snapshot**, **Included by settings**, **Changes pending**, **Excluded or unverified**), a drag-and-drop **Check in Snapshot** dropzone, an **Important exclusions** callout, and one-click **Highlight** scanning with prev/next match jump (**Edit Rules…** opens Skip rules inline in **Settings**).
+- **Schedule:** Live `launchd` job status, script/permission health, retention and compaction summary, config mirror status, optional on-demand **Secondary local archive** (`secondary-config`), and logs.
 - **Security:** Every check explicitly badged **Verified**, **Self-reported**, **Unverified**, or **Needs attention** with timestamps (Full Disk Access, FileVault, Keychain, notifications, B2 key scope), monthly verification history, and repeatable SHA-256 **Disaster Recovery Drills**.
-- **Settings:** Inline sidebar destination for **Open at login**, notification sound, optional HTTPS external check-ins (sends an empty GET after clean backups; failures surface in **Unresolved**), and quick access to backup configuration.
+- **Settings:** All app and backup settings inline on one page—**Open at login**, alerts, optional HTTPS external check-ins, repository link, Mac name, folders and skip rules, backup schedule, weekly compaction (`PRUNE_INTERVAL_DAYS`), and monthly check settings—with sticky **Save Changes** and **Revert** controls.
 
 ### Setup and menu bar
 
@@ -112,7 +112,7 @@ Useful installer flags: `backup/install.sh status`, `--dry-run`, `--no-first-run
 <a href="docs/images/menu-files-light.png">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/images/menu-files-dark.png">
-    <img src="docs/images/menu-files-light.png" alt="Menu bar popover showing active backup progress and last upload size">
+    <img src="docs/images/menu-files-light.png" alt="Menu bar popover showing backup status, last upload, next scheduled run, and quick actions">
   </picture>
 </a>
 
