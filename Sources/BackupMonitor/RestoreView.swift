@@ -53,6 +53,8 @@ struct RestoreView: View {
     @Environment(\.restoreStart) private var start
     @State private var snapshotID: Snapshot.ID?
     @State private var history = DirectoryHistory(RestoreView.home)
+    private let queue = RestoreQueue.shared
+    @State private var showingQueue = false
     @State private var showingRecent = false
     @State private var initialized = false
     private var directory: String { history.current }
@@ -118,6 +120,7 @@ struct RestoreView: View {
             .contextMenu(forSelectionType: SnapshotNode.ID.self) { ids in
                 if !ids.isEmpty {
                     Button("Restore…") { beginRestore(ids) }
+                    Button("Add to Restore Queue") { enqueue(nodes.filter { ids.contains($0.id) }) }
                     Button("Copy Path") { copyPaths(ids.sorted()) }
                 }
             } primaryAction: { ids in
@@ -136,7 +139,7 @@ struct RestoreView: View {
             Group {
                 if let snapshot {
                     RestoreInspector(snapshot: snapshot, isLatest: snapshot.id == model.snapshots.first?.id,
-                                     directory: directory, items: selectedNodes, showVersion: { source, path in
+                                     directory: directory, items: selectedNodes, enqueue: enqueue, showVersion: { source, path in
                                          snapshotID = source.id
                                          reveal(path, source: source)
                                      }) { items, source, measured in
@@ -177,9 +180,23 @@ struct RestoreView: View {
                     .help("Recent Restores")
                     .popover(isPresented: $showingRecent) { RecentRestoresView() }
             }
+            ToolbarItem {
+                Button { showingQueue = true } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "list.bullet.rectangle")
+                        if queue.pendingCount > 0 {
+                            Text(queue.pendingCount.formatted()).font(.caption.bold()).monospacedDigit()
+                                .padding(.horizontal, 5).background(.quaternary, in: Capsule())
+                        }
+                    }
+                }
+                .accessibilityLabel("Restore Queue, \(queue.pendingCount) pending")
+                .help("Restore Queue")
+            }
             ToolbarItem { HostPicker() }
             ToolbarItem { SnapshotMenu(selection: $snapshotID) }
         }
+        .sheet(isPresented: $showingQueue) { RestoreQueueSheet(queue: queue) }
         .sheet(isPresented: $finding) {
             if let snapshot {
                 SnapshotSearch(current: snapshot, snapshots: model.snapshots) { source, path in
@@ -193,17 +210,11 @@ struct RestoreView: View {
             if initialized { await load() }
         }
         .onAppear {
-            guard !initialized else { return }
-            initialized = true
-            snapshotID = model.requestedSnapshotID
-            model.requestedSnapshotID = nil
-            history = DirectoryHistory(start?.directory ?? root)
-            if let rawPath = model.revealPath {
-                let target = Self.revealTarget(for: rawPath)
-                model.revealPath = nil
-                history = DirectoryHistory(target.directory)
-                pendingPath = target.selection
+            if !initialized {
+                initialized = true
+                history = DirectoryHistory(start?.directory ?? root)
             }
+            consumeRequest()
         }
         .onChange(of: source) {
             snapshotID = nil
@@ -211,7 +222,10 @@ struct RestoreView: View {
             search = ""
             pendingPath = nil
             history = DirectoryHistory(root)
+            consumeRequest()
         }
+        .onChange(of: model.revealPath) { consumeRequest() }
+        .onChange(of: model.requestedSnapshotID) { consumeRequest() }
         .onChange(of: root) { old, new in
             if snapshot != nil && directory == old && pendingPath == nil { history = DirectoryHistory(new) }
         }
@@ -292,6 +306,44 @@ struct RestoreView: View {
             self.error = error.localizedDescription
         }
         loading = false
+    }
+
+    private func consumeRequest() {
+        let path = model.revealPath
+        guard path != nil || model.requestedSnapshotID != nil else { return }
+        snapshotID = model.requestedSnapshotID
+        model.requestedSnapshotID = nil
+        model.revealPath = nil
+        finding = false
+        showingQueue = false
+        search = ""
+        selection = []
+        pendingPath = nil
+        if let path {
+            let target = Self.revealTarget(for: path)
+            history.open(target.directory)
+            if let id = target.selection, loadedKey == locationKey { selection = [id] }
+            else { pendingPath = target.selection }
+        } else {
+            history = DirectoryHistory(root)
+        }
+    }
+
+    private func enqueue(_ items: [SnapshotNode]) {
+        guard let snapshot, !items.isEmpty else { return }
+        let scope = model.restoreScope
+        let originDirectory = directory
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        panel.canCreateDirectories = true
+        panel.directoryURL = Paths.home.appending(path: "Downloads")
+        panel.prompt = "Add to Restore Queue"
+        panel.message = "Each item will restore into a separate new folder here."
+            + (snapshot.source == nil ? "" : " The queue retains the local archive and password file paths until you remove the item.")
+        guard panel.runModal() == .OK, let parent = panel.url else { return }
+        queue.enqueue(scope: scope, snapshot: snapshot, directory: originDirectory, items: items, parent: parent)
+        showingQueue = true
     }
 
     private func beginRestore(_ ids: Set<SnapshotNode.ID>) {
@@ -462,6 +514,7 @@ private struct RestoreInspector: View {
     let isLatest: Bool
     let directory: String
     let items: [SnapshotNode]
+    let enqueue: ([SnapshotNode]) -> Void
     let showVersion: (Snapshot, String) -> Void
     /// Restore these items from this snapshot; the size is passed on when already measured.
     let restore: ([SnapshotNode], Snapshot, (files: Int, bytes: Int64)?) -> Void
@@ -646,6 +699,10 @@ private struct RestoreInspector: View {
             .controlSize(.large)
             .keyboardShortcut("r")
             .help("Restore (⌘R)")
+            .padding(.horizontal, 14)
+            Button { enqueue(items) } label: {
+                Label("Add to Restore Queue", systemImage: "text.badge.plus").frame(maxWidth: .infinity)
+            }
             .padding(.horizontal, 14)
             .padding(.bottom, 14)
         }
@@ -929,5 +986,103 @@ struct RestoreSheet: View {
         panel.message = "A new folder for this restore is created inside the folder you choose."
         panel.directoryURL = job.destination.deletingLastPathComponent()
         if panel.runModal() == .OK, let url = panel.url { job.chooseParent(url) }
+    }
+}
+
+private struct RestoreQueueSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    let queue: RestoreQueue
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Text("Restore Queue").font(.headline)
+                Spacer()
+                if queue.running {
+                    Button("Pause") { queue.pause() }
+                } else {
+                    Button(queue.entries.contains { $0.status == .paused } ? "Resume" : "Start") { queue.start() }
+                        .buttonStyle(.borderedProminent)
+                        .disabled(queue.pendingCount == 0 || queue.storageError != nil)
+                }
+            }
+            Text("Items restore one at a time. Pausing removes the partial copy. Resume downloads that item again. Provider charges may apply.")
+                .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            if let error = queue.storageError {
+                HStack {
+                    Label(error, systemImage: "exclamationmark.triangle").foregroundStyle(.red)
+                    Button("Reload") { queue.reload() }.disabled(queue.running)
+                }
+            }
+            List(queue.entries) { entry in
+                RestoreQueueRow(queue: queue, entry: entry)
+            }
+            .overlay {
+                if queue.entries.isEmpty {
+                    ContentUnavailableView("No queued restores", systemImage: "list.bullet.rectangle",
+                                           description: Text("Select files or folders in Restore and choose Add to Restore Queue."))
+                }
+            }
+            HStack {
+                Button("Clear Completed") { queue.clearCompleted() }
+                    .disabled(!queue.entries.contains { $0.status == .completed } || queue.storageError != nil)
+                Spacer()
+                Button("Done") { dismiss() }.keyboardShortcut(.cancelAction)
+            }
+        }.padding(20).frame(width: 580, height: 460)
+    }
+}
+
+private struct RestoreQueueRow: View {
+    let queue: RestoreQueue
+    let entry: RestoreQueueEntry
+
+    private var status: String {
+        switch entry.status {
+        case .queued: "Queued"
+        case .restoring: entry.destination == nil ? "Preparing…" : "Restoring…"
+        case .paused: "Paused"
+        case .completed: "Completed"
+        case .failed: "Failed"
+        case .cancelled: "Cancelled"
+        }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 5) {
+            HStack {
+                Label(entry.item.name, systemImage: entry.item.type == "dir" ? "folder" : "doc")
+                    .lineLimit(1).truncationMode(.middle).help(entry.item.path)
+                Spacer()
+                Text(status).foregroundStyle(.secondary)
+                controls.controlSize(.small).disabled(queue.storageError != nil)
+            }
+            let path = (entry.destination ?? entry.destinationParent).path
+            Text("\(entry.snapshot.hostname) · \(entry.snapshot.shortID) → \(path)")
+                .font(.caption).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle).help(path)
+            if entry.status.pending || entry.status == .completed {
+                let fraction = Double(entry.bytesRestored) / Double(max(1, entry.totalBytes))
+                ProgressView(value: entry.status == .completed ? 1 : max(0, min(fraction, 1)))
+                    .accessibilityLabel("Restore progress")
+            }
+            if entry.status == .restoring || entry.status == .completed {
+                Text("\(Format.bytes(entry.bytesRestored)) of \(Format.bytes(entry.totalBytes)) · \(entry.filesRestored) files")
+                    .font(.caption).monospacedDigit().foregroundStyle(.secondary)
+            }
+            if case .failed(let reason) = entry.status {
+                Text(reason).font(.caption).foregroundStyle(.red).textSelection(.enabled)
+            }
+        }.padding(.vertical, 5)
+    }
+
+    @ViewBuilder private var controls: some View {
+        if entry.status == .completed, let folder = entry.destination {
+            Button("Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting([folder]) }
+        } else if entry.status == .cancelled && !entry.reservedByQueue {
+            Button("Remove") { queue.remove(entry.id) }
+        } else {
+            if case .failed = entry.status { Button("Retry") { queue.retry(entry.id) } }
+            Button("Cancel") { Task { await queue.cancel(entry.id) } }
+        }
     }
 }
