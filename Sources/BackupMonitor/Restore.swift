@@ -180,7 +180,9 @@ final class RestoreJob: Identifiable {
 
     let id = UUID()
     let snapshot: Snapshot
-    private let origin = Paths.config.scope
+    private let origin: String
+    private let statusLogURL: URL
+    private let currentScope: @Sendable () -> String
     let directory: String
     let items: [SnapshotNode]
     var phase: Phase = .measuring
@@ -195,11 +197,17 @@ final class RestoreJob: Identifiable {
     private var task: Task<Void, Never>?
 
     /// `measured` skips measuring again when the size is already known.
-    init(snapshot: Snapshot, directory: String, items: [SnapshotNode], measured: (files: Int, bytes: Int64)? = nil) {
+    init(snapshot: Snapshot, directory: String, items: [SnapshotNode], measured: (files: Int, bytes: Int64)? = nil,
+         originScope: String = Paths.config.scope, statusLogURL: URL = Paths.statusLog,
+         currentScope: @escaping @Sendable () -> String = { Paths.config.scope },
+         destinationParent: URL = Paths.home.appending(path: "Downloads")) {
+        self.origin = originScope
+        self.statusLogURL = statusLogURL
+        self.currentScope = currentScope
         self.snapshot = snapshot
         self.directory = directory
         self.items = items
-        destination = Self.defaultDestination(for: snapshot, in: Paths.home.appending(path: "Downloads"))
+        destination = Self.defaultDestination(for: snapshot, in: destinationParent)
         if let measured {
             files = measured.files
             bytes = measured.bytes
@@ -280,7 +288,7 @@ final class RestoreJob: Identifiable {
     }
 
     func start() {
-        guard origin == Paths.config.scope else { phase = .failed("Destination changed. Reopen Restore."); return }
+        guard origin == currentScope() else { phase = .failed("Destination changed. Reopen Restore."); return }
         guard phase == .ready, !items.isEmpty,
               items.allSatisfy({ !["", ".", ".."].contains($0.name) && !$0.name.contains("/") }) else { return }
         if let freeSpace, bytes > freeSpace { phase = .failed("There is no longer enough free space. Choose another folder."); return }
@@ -302,8 +310,7 @@ final class RestoreJob: Identifiable {
             let (result, output) = await Restic.restore(snapshot: snapshot, directory: directory, items: items, destination: destination) {
                 self.progress = $0
             }
-            errors = output.errors
-            finish(status: result.status, exitMessage: output.exitMessage, stderr: result.errorOutput)
+            await finish(status: result.status, output: output, stderr: result.errorOutput)
         }
     }
 
@@ -319,7 +326,8 @@ final class RestoreJob: Identifiable {
     func stopForQuit() {
         guard phase == .restoring else { return }
         task?.cancel()
-        RestoreLog.write("WARN", "\(logSummary)  \(progress?.bytesRestored ?? 0) bytes  \(elapsed)s  \"stopped because Restic Pilot quit\"")
+        phase = .stopped
+        record("WARN", "stopped because Restic Pilot quit")
     }
 
     private var logSummary: String {
@@ -328,39 +336,84 @@ final class RestoreJob: Identifiable {
 
     private var elapsed: Int { Int(Date.now.timeIntervalSince(startedAt)) }
 
+    private func record(_ outcome: String, _ reason: String? = nil) {
+        var detail = "\(logSummary)  \(progress?.bytesRestored ?? 0) bytes  \(elapsed)s"
+        if let reason { detail += "  \"\(reason.replacingOccurrences(of: "\"", with: "'"))\"" }
+        RestoreLog.write(outcome, detail, to: statusLogURL)
+    }
+
+    /// Check the actual destination off the main actor. A dangling symlink is a restored item too.
+    nonisolated static func validationFailure(summary: RestoreProgress?, items: [SnapshotNode],
+                                              destination: URL, expectedFiles: Int) async -> String? {
+        guard let summary, summary.messageType == "summary" else {
+            return "restic exited without reporting a restore summary. Check the destination folder before assuming files were restored."
+        }
+        let restored = summary.filesRestored ?? 0
+        let skipped = summary.filesSkipped ?? 0
+        guard restored >= 0, skipped >= 0 else {
+            return "restic reported invalid file counts. Check the destination folder before retrying."
+        }
+        for item in items {
+            if Task.isCancelled { return nil }
+            let url = destination.appending(path: item.name, directoryHint: .notDirectory)
+            var info = stat()
+            guard lstat(url.path(percentEncoded: false), &info) == 0 else {
+                return "Couldn’t find “\(item.name)” in the restore folder. Check the destination before retrying."
+            }
+            guard item.isDirectory == ((info.st_mode & S_IFMT) == S_IFDIR) else {
+                return "“\(item.name)” has a different type in the restore folder. Check the destination before retrying."
+            }
+        }
+        if restored == 0 && skipped == 0 && (expectedFiles > 0 || items.contains(where: { !$0.isDirectory })) {
+            return "restic reported no files restored or skipped. Check the destination folder before retrying."
+        }
+        return nil
+    }
+
     /// restic restore exits 1 both when nothing could be done and when some files failed; the
     /// per-file error lines and the restored count tell the two apart.
-    private func finish(status: Int32, exitMessage: String?, stderr: String) {
+    private func finish(status: Int32, output: RestoreOutput, stderr: String) async {
+        let failure = status == 0 ? await Self.validationFailure(summary: output.progress, items: items,
+                                                                 destination: destination, expectedFiles: files) : nil
         finishedAt = .now
-        let restored = progress?.bytesRestored ?? 0
-        let partial = !errors.isEmpty && (progress?.filesRestored ?? 0) > 0
-        if task?.isCancelled == true {
+        guard phase == .restoring else { return } // A quit already recorded the interruption.
+        errors = output.errors
+        let partial = !errors.isEmpty && (output.progress?.filesRestored ?? 0) > 0
+        if Task.isCancelled {
             phase = .stopped
-            RestoreLog.write("WARN", "\(logSummary)  \(restored) bytes  \(elapsed)s  \"stopped before finishing\"")
+            record("WARN", "stopped before finishing")
+        } else if let failure {
+            phase = .failed(failure)
+            record("FAIL", failure)
         } else if status == 0 && errors.isEmpty {
             phase = .finished
-            RestoreLog.write("OK  ", "\(logSummary)  \(restored) bytes  \(elapsed)s")
+            record("OK  ")
         } else if status == 0 || (status == 1 && partial) {
             phase = .finished
-            RestoreLog.write("WARN", "\(logSummary)  \(restored) bytes  \(elapsed)s  \"\(errors.count) restore issue\(errors.count == 1 ? "" : "s")\"")
+            record("WARN", "\(errors.count) restore issue\(errors.count == 1 ? "" : "s")")
         } else {
-            let reason = status == 11 ? "The repository is locked by the integrity check, which can take 15 minutes. Try again when it finishes."
-                : exitMessage ?? errors.last ?? Restic.lastLine(stderr) ?? "restic exited \(status)"
+            let detail = [output.exitMessage, errors.last, Restic.lastLine(stderr)]
+                .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .first { !$0.isEmpty }
+            let reason = status == 11
+                ? "The repository is locked by another operation. Try again once it finishes." + (detail.map { " " + $0 } ?? "")
+                : detail ?? "restic exited \(status)"
             phase = .failed(reason)
-            RestoreLog.write("FAIL", "\(logSummary)  \(restored) bytes  \(elapsed)s  \"\(reason.replacingOccurrences(of: "\"", with: "'"))\"")
+            record("FAIL", reason)
         }
     }
 }
 
 /// Restores are recorded in status.log beside the backup events, so Activity shows them.
 enum RestoreLog {
-    static func write(_ outcome: String, _ detail: String) {
+    static func write(_ outcome: String, _ detail: String, to url: URL = Paths.statusLog) {
         let formatter = DateFormatter()
         formatter.locale = Locale(identifier: "en_US_POSIX")
         formatter.dateFormat = "yyyy-MM-dd HH:mm"
         let line = "\(formatter.string(from: .now)) \(outcome) \(detail)\n"
         // Append mode, so a line from the backup script written at the same moment is never overwritten.
-        guard let file = fopen(Paths.statusLog.path(percentEncoded: false), "a") else { return }
+        try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        guard let file = fopen(url.path(percentEncoded: false), "a") else { return }
         fputs(line, file)
         fclose(file)
     }

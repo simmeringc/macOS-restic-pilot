@@ -90,6 +90,126 @@ import Testing
         #expect(output.progress?.filesRestored == 1)
     }
 
+    /// The stand-in switches the active scope after launch, then runs inside the reserved target.
+    @MainActor private func restore(_ script: String, type: String = "file", expectedFiles: Int = 1,
+                                    quit: Bool = false) async throws -> (job: RestoreJob, record: RunRecord) {
+        let home = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        try RestoreJob.reserve(home)
+        defer { try? FileManager.default.removeItem(at: home) }
+        let source = try snapshot(in: home, script: """
+        set -e
+        while [ "$#" -gt 1 ] && [ "$1" != --target ]; do shift; done
+        [ "$1" = --target ] && cd "$2" || exit 9
+        touch ../switched
+        \(script)
+        """)
+        let node = SnapshotNode(name: "doc", type: type, path: "/home/doc", size: nil, mtime: .now)
+        let origin = Paths.Scoped(home: home, scope: "origin")
+        let other = Paths.Scoped(home: home, scope: "other")
+        let switched = home.appending(path: "switched")
+        let job = RestoreJob(snapshot: source, directory: "/home", items: [node], measured: (expectedFiles, 0),
+                             originScope: origin.scope, statusLogURL: origin.statusLog,
+                             currentScope: { FileManager.default.fileExists(atPath: switched.path) ? other.scope : origin.scope },
+                             destinationParent: home)
+        job.start()
+        defer { job.stop() }
+        try #require(job.phase == .restoring)
+        let deadline = ContinuousClock.now + .seconds(5)
+        while job.finishedAt == nil && ContinuousClock.now < deadline {
+            if quit && job.progress?.bytesRestored == 1 { job.stopForQuit() }
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        try #require(job.finishedAt != nil)
+        #expect(FileManager.default.fileExists(atPath: switched.path))
+        #expect(!FileManager.default.fileExists(atPath: other.statusLog.path))
+        let log = try String(contentsOf: origin.statusLog, encoding: .utf8)
+        let records = RunRecord.parseLines(log)
+        #expect(records.count == 1)
+        let record = try #require(records.first)
+        #expect(record.isLocalRestore)
+        return (job, record)
+    }
+
+    @Test @MainActor func completionAndQuitStayWithOrigin() async throws {
+        let completed = try await restore(#"""
+        touch doc
+        echo '{"message_type":"summary","files_restored":1}'
+        """#)
+        #expect(completed.job.phase == .finished)
+        #expect(completed.record.outcome == .ok)
+        let stopped = try await restore(#"""
+        echo '{"message_type":"status","bytes_restored":1}'
+        exec /bin/sleep 3
+        """#, quit: true)
+        #expect(stopped.job.phase == .stopped)
+        #expect(stopped.record.outcome == .warn)
+        #expect(stopped.record.detail.contains("stopped because Restic Pilot quit"))
+    }
+
+    @Test @MainActor func cleanExitNeedsSummary() async throws {
+        let result = try await restore(#"""
+        touch doc
+        echo '{"message_type":"status","files_restored":1}'
+        """#)
+        guard case .failed(let reason) = result.job.phase else { Issue.record("Accepted progress as a summary"); return }
+        #expect(reason.contains("without reporting a restore summary"))
+        #expect(result.record.outcome == .fail)
+    }
+
+    @Test @MainActor func summaryCannotSubstituteForMissingOutput() async throws {
+        let result = try await restore(#"echo '{"message_type":"summary","files_restored":1}'"#)
+        guard case .failed(let reason) = result.job.phase else { Issue.record("Accepted a missing file"); return }
+        #expect(reason.contains("doc"))
+        #expect(result.record.outcome == .fail)
+    }
+
+    @Test @MainActor func zeroFilesAllowedOnlyForEmptyFolderOrSkippedItems() async throws {
+        let invalid = try await restore(#"""
+        touch doc
+        echo '{"message_type":"summary","files_restored":-1}'
+        """#)
+        #expect(invalid.record.outcome == .fail)
+        let summary = #"echo '{"message_type":"summary","files_restored":0}'"#
+        for (type, count, command) in [("file", 0, "touch doc"), ("dir", 1, "mkdir doc")] {
+            let result = try await restore("\(command)\n\(summary)", type: type, expectedFiles: count)
+            guard case .failed(let reason) = result.job.phase else { Issue.record("Accepted an empty restore"); return }
+            #expect(reason.contains("no files restored"))
+            #expect(result.record.outcome == .fail)
+        }
+        let empty = try await restore("mkdir doc\n\(summary)", type: "dir", expectedFiles: 0)
+        #expect(empty.job.phase == .finished)
+        #expect(empty.record.outcome == .ok)
+        let skipped = try await restore(#"""
+        touch doc
+        echo '{"message_type":"summary","files_restored":0,"files_skipped":1}'
+        """#)
+        #expect(skipped.job.phase == .finished)
+        #expect(skipped.job.errors.first?.contains("skipped") == true)
+        #expect(skipped.record.outcome == .warn)
+    }
+
+    @Test @MainActor func danglingSymlinkIsRestored() async throws {
+        let result = try await restore(#"""
+        ln -s missing doc
+        echo '{"message_type":"summary","files_restored":1}'
+        """#, type: "symlink")
+        #expect(result.job.phase == .finished)
+        #expect(result.record.outcome == .ok)
+    }
+
+    @Test @MainActor func lockMessageIncludesAvailableDetail() async throws {
+        for detail in [#"{"message_type":"exit_error","message":"lock held by another host"}"#,
+                       #"{"message_type":"error","error":{"message":"lock held by another host"}}"#,
+                       "lock held by another host"] {
+            let result = try await restore("echo '\(detail)' >&2\nexit 11")
+            guard case .failed(let reason) = result.job.phase else { Issue.record("Accepted locked repository"); return }
+            #expect(reason.contains("locked by another operation"))
+            #expect(reason.contains("lock held by another host"))
+            #expect(!reason.contains("15 minutes") && !reason.contains("integrity check"))
+            #expect(result.record.outcome == .fail)
+        }
+    }
+
     @Test func snapshotDiffIsBoundedAndHonorsCancellation() async throws {
         let folder = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
         try RestoreJob.reserve(folder)
