@@ -174,7 +174,7 @@ enum SnapshotRunner {
                           to: directory.appending(path: "setup-7-finish-done-\(name).png"))
             await capture(SetupPrompt {}.background(Color(nsColor: .windowBackgroundColor)), size: CGSize(width: 320, height: 10), titled: false,
                           appearance: appearance, to: directory.appending(path: "setup-menu-\(name).png"))
-            await capture(SettingsEditor().environment(model), size: CGSize(width: 620, height: 1500), titled: false, appearance: appearance,
+            await capture(MonitorSettings().environment(model), size: CGSize(width: 780, height: 2100), titled: true, appearance: appearance,
                           to: directory.appending(path: "settings-editor-\(name).png"))
         }
     }

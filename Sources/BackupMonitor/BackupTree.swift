@@ -400,7 +400,7 @@ struct CoverageRowItem: Identifiable {
 }
 
 extension ExclusionGroup {
-    /// Highlight known exclusions immediately. Only Count Items walks unopened folders.
+    /// Highlight known exclusions immediately while the full count runs.
     func loadedMatches(tree: BackupTreeNode, loaded: [String: [BackupTreeNode]]) -> ExclusionCounter.Result {
         var result = ExclusionCounter.Result()
         func visit(_ node: BackupTreeNode) {
@@ -470,7 +470,6 @@ struct CoverageView: View {
     @State private var verifiedSnapshot: String?
     @State private var matches = ExclusionMatches()
     @State private var revealError = false
-    @State private var editingSettings = false
     @State private var verified: Set<String> = []
     @State private var checkVersion = UUID()
     @State private var nestedVerified = 0
@@ -505,7 +504,7 @@ struct CoverageView: View {
             ExclusionsSection(groups: groups, entry: countEntry, counting: countTask != nil,
                               available: canCount, rules: rules, selected: $selectedExclusion,
                               query: $ruleQuery, inspectVersion: inspectVersion,
-                              edit: { editingSettings = true }, count: count, cancel: cancelCount)
+                              count: count, cancel: cancelCount)
                 .inspectorColumnWidth(min: 280, ideal: 330, max: 420)
         }
         .task(id: model.refreshedAt) { refreshSettings() }
@@ -522,13 +521,11 @@ struct CoverageView: View {
                 query = ""
             }
             selectMatches()
+            scanIfNeeded()
         }
         .onChange(of: mode) { collapsed.removeAll() }
         .onChange(of: query) { collapsed.removeAll() }
         .onDisappear { cancelCount() }
-        .sheet(isPresented: $editingSettings, onDismiss: refreshSettings) {
-            SettingsEditor(expandSkipRules: true).environment(model)
-        }
         .navigationTitle("Coverage")
         .searchable(text: $query, prompt: "Filter loaded folders and files")
         .toolbar {
@@ -538,6 +535,10 @@ struct CoverageView: View {
             .help("Show or hide exclusion rules")
             .accessibilityValue(showingExclusions ? "Shown" : "Hidden")
         }
+    }
+
+    nonisolated static func shouldScan(selection: Int?, hasCount: Bool, counting: Bool, canCount: Bool) -> Bool {
+        selection != nil && !hasCount && !counting && canCount
     }
 
     private var canCount: Bool { rules.problem == nil && settings?.roots.isEmpty == false }
@@ -649,9 +650,20 @@ struct CoverageView: View {
             .font(.caption).lineLimit(2).help(important.map(\.path).joined(separator: "\n"))
     }
 
+    // Only explicit Highlight and Inspect actions can start a scan here.
+    private func scanIfNeeded() {
+        if Self.shouldScan(selection: selectedExclusion, hasCount: countEntry != nil, counting: countTask != nil, canCount: canCount) {
+            count()
+        }
+    }
+
     private func inspect(_ item: ExcludeRules.ImportantExclusion) {
+        mode = "All"
+        query = ""
         ruleQuery = ""
         showingExclusions = true
+        // Re-inspecting a cancelled selection does not fire onChange.
+        if selectedExclusion == item.groupID { scanIfNeeded() }
         selectedExclusion = item.groupID
         inspectVersion = UUID()
         // Only the Library callouts sit below the top level. Materialize that one folder
@@ -666,17 +678,22 @@ struct CoverageView: View {
     @ViewBuilder private var matchControls: some View {
         if let selectedExclusion, let group = groups.first(where: { $0.id == selectedExclusion }) {
             VStack(alignment: .leading, spacing: 4) {
-                HStack {
+                let controls = compact ? AnyLayout(VStackLayout(alignment: .leading, spacing: 4)) : AnyLayout(HStackLayout())
+                controls {
                     Text(ExcludeRules.shortReason(group.reason)).lineLimit(1).help(group.reason)
-                    Spacer(minLength: 0)
-                    if countTask != nil {
-                        Button("Cancel", action: cancelCount)
-                    } else if countEntry == nil {
-                        Button("Count Items", action: count).disabled(!canCount)
-                    } else if matches.current == nil {
-                        Text(group.partial ? "No known matches" : "No matches found")
-                    }
-                    Button("Clear") { self.selectedExclusion = nil }
+                    if !compact { Spacer(minLength: 0) }
+                    HStack {
+                        if countTask != nil {
+                            ProgressView().controlSize(.small)
+                            Text("Scanning for matches…").foregroundStyle(.secondary)
+                            Button("Cancel", action: cancelCount)
+                        } else if countEntry == nil {
+                            Button("Count Items", action: count).disabled(!canCount)
+                        } else if matches.current == nil {
+                            Text(group.partial ? "No known matches" : "No matches found")
+                        }
+                        Button("Clear") { self.selectedExclusion = nil }
+                    }.layoutPriority(1)
                 }
                 if matches.current != nil {
                     let layout = compact ? AnyLayout(VStackLayout(alignment: .leading, spacing: 3)) : AnyLayout(HStackLayout())
@@ -826,6 +843,7 @@ struct CoverageView: View {
 }
 
 private struct CoveragePill: ButtonStyle {
+    @Environment(\.isEnabled) private var isEnabled
     let active: Bool
 
     func makeBody(configuration: Configuration) -> some View {
@@ -835,7 +853,7 @@ private struct CoveragePill: ButtonStyle {
             .foregroundStyle(active ? Color.white : Color.primary)
             .background(active ? Color.accentColor : Color.secondary.opacity(0.12), in: Capsule())
             .contentShape(Capsule())
-            .opacity(configuration.isPressed ? 0.65 : 1)
+            .opacity(isEnabled ? (configuration.isPressed ? 0.65 : 1) : 0.45)
             .accessibilityAddTraits(active ? .isSelected : [])
     }
 }
@@ -1251,7 +1269,6 @@ private struct ExclusionsSection: View {
     @Binding var selected: Int?
     @Binding var query: String
     let inspectVersion: UUID
-    let edit: () -> Void
     let count: () -> Void
     let cancel: () -> Void
 
@@ -1268,9 +1285,11 @@ private struct ExclusionsSection: View {
                 HStack {
                     Text("Exclusions").font(.headline)
                     Spacer()
-                    Button("Edit Rules…", action: edit)
-                        .disabled(model.settingsBusy)
-                        .help(model.settingsBusy ? "Wait for the current job to finish before editing." : "Edit skip rules")
+                    Button("Edit Rules…") {
+                        model.expandSkipRules = true
+                        model.requestedSection = .settings
+                    }
+                    .help("Edit skip rules in Settings")
                 }
                 HStack {
                     if counting {
@@ -1392,7 +1411,7 @@ private struct ExclusionsSection: View {
                 }
                 .buttonStyle(CoveragePill(active: active)).fixedSize()
                 .disabled(!available && !active)
-                .help(active ? "Clear highlight" : "Highlight loaded matches. Count Items to find more.")
+                .help(active ? "Clear highlight" : "Highlight matches and reveal the first one.")
             }
         }
         .padding(10)

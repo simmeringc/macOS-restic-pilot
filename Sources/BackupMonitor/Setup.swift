@@ -137,7 +137,6 @@ struct SetupSection: View {
     @State private var running = false
     @State private var output: String?
     @State private var showOutput = false
-    @State private var editing = false
     @State private var confirmScheduling = false
     @State private var failure: String?
 
@@ -177,7 +176,6 @@ struct SetupSection: View {
                                 Button("Repair Tools") { Task { await install(toolsOnly: true) } }
                             }
                         } else {
-                            Button("Edit Backup Settings…") { editing = true }.disabled(!Paths.config.found)
                             Button(actionTitle(report.summary)) { Task { await install() } }
                         }
                         Button("Run Setup Again…") { model.setupActive = true }
@@ -212,7 +210,7 @@ struct SetupSection: View {
         } footer: {
             Text(report?.unscheduled == true
                  ? "After recovery, choose Enable Scheduled Backups and connect to the existing repository. Review the folders and retention periods before starting backups and automatic cleanup."
-                 : "Use Edit Backup Settings to change folders, exclusions, timing, retention and compaction. Run Setup Again tests storage and credentials without rotating the repository password. Install, Update and Repair install scripts and load scheduled jobs. To remove them, run install.sh uninstall from the app’s Resources/backup folder.")
+                 : "Edit folders, exclusions, timing, retention and compaction in Settings. Use Run Setup Again to change storage or credentials without rotating the repository password. Install, Update and Repair install scripts and load scheduled jobs. To remove them, run install.sh uninstall from the app’s Resources/backup folder.")
                 .font(.caption).foregroundStyle(.secondary)
                 .multilineTextAlignment(.leading)
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -223,9 +221,6 @@ struct SetupSection: View {
             Button("Review Backup Settings") { model.setupActive = true }
         } message: {
             Text("Finish restoring first. Choose Connect in setup, then review the Mac name, folders and retention. Set Up starts scheduled backups and can remove older snapshots.")
-        }
-        .sheet(isPresented: $editing, onDismiss: { failure = nil; Task { report = await Setup.status() } }) {
-            SettingsEditor().environment(model)
         }
     }
 

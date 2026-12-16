@@ -92,3 +92,138 @@ import Testing
         #expect(SetupFlow.backupFinishedSince(nil, lastSuccess: start, isBackingUp: false))
     }
 }
+
+@Suite @MainActor struct InlineBackupSettings {
+    private func settings(in home: URL) throws -> BackupSettingsDraft {
+        let directory = home.appending(path: ".config/backup-monitor")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        try StagedSettings(directory: directory, config: "RESTIC_HOST=my-mac\nKEEP_DAILY=1y6m\n",
+                           paths: "Documents\n", excludes: "*.tmp\n").apply()
+        return BackupSettingsDraft(home: home)
+    }
+
+    @Test func everyEditableFieldMarksTheDraftDirtyAndReverts() throws {
+        let box = try SetupEndToEnd.Sandbox()
+        defer { box.remove() }
+        let draft = try settings(in: box.home)
+        let original = draft.answers
+        let edits: [(BackupSettingsDraft) -> Void] = [
+            { $0.answers.host = "new-mac" },
+            { $0.answers.wholeHome = true },
+            { $0.answers.folders.append(".config") },
+            { $0.answers.excludes = "" },
+            { $0.answers.intervalMinutes = 30 },
+            { $0.answers.keepAllDays = 14 },
+            { $0.answers.keepDailyDays = 180 },
+            { $0.answers.watchdogHours = 4 },
+            { $0.pruneIntervalDays = 90 },
+            { $0.answers.checkSubset = "1/10" },
+            { $0.restoreFiles = 100 }
+        ]
+        #expect(!draft.hasUnsavedChanges)
+        for edit in edits {
+            edit(draft)
+            #expect(draft.hasUnsavedChanges)
+            #expect(draft.problems.isEmpty)
+            draft.revert()
+            #expect(!draft.hasUnsavedChanges)
+            #expect(draft.answers == original)
+            #expect(draft.pruneIntervalDays == 7 && draft.restoreFiles == 3)
+        }
+    }
+
+    @Test func invalidChangesBlockSaving() throws {
+        let box = try SetupEndToEnd.Sandbox()
+        defer { box.remove() }
+        let draft = try settings(in: box.home)
+        let edits: [(BackupSettingsDraft) -> Void] = [
+            { $0.answers.host = "bad host" },
+            { $0.answers.folders = [] },
+            { $0.answers.folders = ["../outside"] },
+            { $0.answers.excludes = "[broken" },
+            { $0.answers.intervalMinutes = 4 },
+            { $0.answers.keepAllDays = 0 },
+            { $0.answers.keepDailyDays = 2 },
+            { $0.answers.watchdogHours = 1 },
+            { $0.pruneIntervalDays = 0 },
+            { $0.pruneIntervalDays = 91 },
+            { $0.answers.checkSubset = "101%" },
+            { $0.restoreFiles = 0 },
+            { $0.restoreFiles = 101 }
+        ]
+        for edit in edits {
+            edit(draft)
+            #expect(!draft.problems.isEmpty)
+            draft.revert()
+            #expect(draft.problems.isEmpty)
+        }
+    }
+
+    @Test func externalEditsReloadOnlyWhenClean() throws {
+        let box = try SetupEndToEnd.Sandbox()
+        defer { box.remove() }
+        let draft = try settings(in: box.home)
+        let directory = box.home.appending(path: ".config/backup-monitor")
+        try StagedSettings(directory: directory, config: "RESTIC_HOST=other-mac\nPRUNE_INTERVAL_DAYS=1\n",
+                           paths: ".\n", excludes: "").apply()
+        draft.reloadIfClean()
+        #expect(draft.answers.host == "other-mac" && draft.pruneIntervalDays == 1)
+        #expect(draft.answers.wholeHome && draft.answers.excludes.isEmpty)
+        #expect(!draft.hasUnsavedChanges)
+        draft.answers.excludes = "*.log"
+        try StagedSettings(directory: directory, config: nil, paths: nil, excludes: "*.cache\n").apply()
+        draft.reloadIfClean()
+        #expect(draft.answers.excludes == "*.log" && draft.original.excludes.isEmpty)
+        draft.revert()
+        #expect(draft.answers.excludes == "*.cache\n" && !draft.hasUnsavedChanges)
+        try Data([0xff]).write(to: directory.appending(path: "excludes"))
+        draft.reloadIfClean()
+        #expect(draft.loadProblem != nil)
+        try Data().write(to: directory.appending(path: "excludes"))
+        draft.reloadIfClean()
+        #expect(draft.loadProblem == nil && draft.answers.excludes.isEmpty)
+    }
+
+    @Test func saveRefreshesTheHostAndPreservesDeferredJobWarnings() async throws {
+        let box = try SetupEndToEnd.Sandbox()
+        defer { box.remove() }
+        let draft = try settings(in: box.home)
+        let directory = box.home.appending(path: ".config/backup-monitor")
+        let config = directory.appending(path: "config")
+        let model = BackupModel(dependencies: .init(
+            home: box.home, loadConfig: { BackupConfig.load(from: config, home: box.home) },
+            job: { _ in JobState() }, snapshots: { _ in [] }), startLoop: false)
+        let previous = CheckInDestination(directory: directory, scope: model.restoreScope)
+        draft.answers.host = "new-mac"
+        draft.answers.excludes = "*.log"
+        draft.pruneIntervalDays = 14
+        await draft.save(model: model) {
+            #expect(draft.saving)
+            #expect(throws: SettingsLock.Failure.self) { try SettingsLock.acquire(home: box.home) }
+            return Shell.Result(status: 0, output: "", errorOutput: "")
+        }
+        #expect(!draft.hasUnsavedChanges && !draft.saving && draft.failure == nil)
+        #expect(draft.original.host == "new-mac" && draft.original.excludes == "*.log\n")
+        #expect(draft.config.keepDaily == "1y6m" && draft.config.pruneIntervalDays == 14)
+        #expect(model.restoreScope == draft.config.scope)
+        #expect(previous.service != CheckInDestination(directory: directory, scope: model.restoreScope).service)
+
+        draft.answers.intervalMinutes = 30
+        await draft.save(model: model) {
+            Shell.Result(status: 0, output: "waiting backup", errorOutput: "")
+        }
+        #expect(!draft.hasUnsavedChanges && draft.failure == Setup.pendingMessage)
+        #expect(draft.original.intervalMinutes == 30)
+
+        draft.answers.host = "local-edit"
+        try "RESTIC_HOST=external-edit\n".write(to: config, atomically: true, encoding: .utf8)
+        await draft.save(model: model) {
+            Issue.record("A stale draft must not reach the installer")
+            return nil
+        }
+        #expect(draft.hasUnsavedChanges && draft.failure != nil)
+        #expect(draft.answers.host == "local-edit")
+        draft.revert()
+        #expect(draft.answers.host == "external-edit" && draft.failure == nil)
+    }
+}

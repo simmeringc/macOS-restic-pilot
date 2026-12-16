@@ -29,6 +29,7 @@ struct BackupMonitorApp: App {
                     NotificationCenter.default.post(name: .openMainWindow, object: nil)
                 }
                 .keyboardShortcut(",", modifiers: .command)
+                .disabled(model.setupActive)
             }
         }
     }

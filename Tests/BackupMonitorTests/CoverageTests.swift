@@ -475,6 +475,14 @@ import Testing
         #expect(CoverageSummary(tree: nil).verified == 0)
     }
 
+    @Test func highlightScansOnlyForAnAvailableUncountedSelection() {
+        #expect(CoverageView.shouldScan(selection: 0, hasCount: false, counting: false, canCount: true))
+        #expect(!CoverageView.shouldScan(selection: 0, hasCount: true, counting: false, canCount: true))
+        #expect(!CoverageView.shouldScan(selection: 0, hasCount: false, counting: true, canCount: true))
+        #expect(!CoverageView.shouldScan(selection: nil, hasCount: false, counting: false, canCount: true))
+        #expect(!CoverageView.shouldScan(selection: 0, hasCount: false, counting: false, canCount: false))
+    }
+
     @Test func highlightBeforeCountingUsesOnlyLoadedMatchesAndTheirAncestors() throws {
         let fixture = try Fixture()
         defer { fixture.remove() }

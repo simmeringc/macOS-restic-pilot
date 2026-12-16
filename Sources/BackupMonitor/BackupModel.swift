@@ -120,6 +120,9 @@ final class BackupModel {
     private(set) var startingBackup = false
     /// Navigation requests from commands, notifications and other sections.
     var requestedSection: SidebarItem?
+    var expandSkipRules = false
+    /// Keep edits and outstanding saves alive when the sidebar changes sections.
+    @ObservationIgnored lazy var backupSettings = BackupSettingsDraft(home: dependencies.home)
     var showingBackupHistory = false
     var activityDay: Date?
     var revealPath: String?
@@ -137,7 +140,7 @@ final class BackupModel {
         return repoError == nil && localSnapshot != nil ? .activity : .snapshots
     }
     /// The window shows setup instead of the sections: on a Mac with no settings yet, or when
-    /// setup is run again from Schedule.
+    /// setup is run again from Schedule or Settings.
     var setupActive: Bool
     /// The restore shown in the Restore sheet. Kept here so it survives leaving the section.
     var restoreJob: RestoreJob? {
