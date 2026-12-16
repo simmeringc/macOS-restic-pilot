@@ -5,6 +5,34 @@ import Testing
 /// The menu bar dot: any backup that lost files, whether unreadable or deleted mid-read, is a
 /// warning (orange, "Last backup had warnings"), and lists show it as one with the details kept.
 @Suite struct HealthRules {
+    @Test func heartbeatHasItsOwnResolutionStream() throws {
+        let failure = try run("2026-10-01 10:00 WARN heartbeat delivery failed")
+        let unrelated = try run("2026-10-01 10:01 OK   heartbeat-other")
+        let unlock = try run("2026-10-01 10:02 INFO unlock removed 1 stale lock(s)")
+        let success = try run("2026-10-01 10:03 OK   heartbeat")
+        #expect(BackupModel.unresolved([unlock, unrelated, failure]) == [failure])
+        #expect(BackupModel.unresolved([success, unlock, failure]).isEmpty)
+    }
+
+    @Test func concurrentRFC3339Parsing() async {
+        await withTaskGroup(of: Bool.self) { group in
+            for _ in 0..<64 {
+                group.addTask {
+                    for _ in 0..<32 {
+                        guard let nano = Restic.parseDate("2026-10-07T13:57:45.323089123-06:00"),
+                              let milli = Restic.parseDate("2026-10-07T19:57:45.323Z"),
+                              let whole = Restic.parseDate("2026-10-07T19:57:45Z"),
+                              abs(nano.timeIntervalSince(whole) - 0.323089123) < 0.000001,
+                              abs(milli.timeIntervalSince(whole) - 0.323) < 0.000001,
+                              Restic.parseDate("invalid") == nil else { return false }
+                    }
+                    return true
+                }
+            }
+            for await valid in group { #expect(valid) }
+        }
+    }
+
     @Test func verificationPersistsUntilItsOwnSuccess() throws {
         let failure = try run("2026-10-01 10:00 FAIL restore test  \"mismatch\"")
         let check = try run("2026-10-03 10:00 OK   check 5%  9s")

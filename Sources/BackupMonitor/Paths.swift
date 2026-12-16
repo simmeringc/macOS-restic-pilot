@@ -9,6 +9,7 @@ enum Paths {
     struct Scoped {
         let home: URL
         let scope: String
+        var configDir: URL { home.appending(path: ".config/backup-monitor") }
         var logDir: URL { home.appending(path: "Library/Logs/restic-data").appending(path: scope) }
         var statusLog: URL { logDir.appending(path: "status.log") }
         var statsCache: URL { logDir.appending(path: "stats-cache.json") }
@@ -18,6 +19,7 @@ enum Paths {
         var lastFinish: URL { logDir.appending(path: "last-finish") }
         var lastCheck: URL { logDir.appending(path: "last-check") }
         var lastPrune: URL { logDir.appending(path: "last-prune") }
+        var currentPhase: URL { logDir.appending(path: "current-phase") }
         var currentRun: URL { logDir.appending(path: "current-run.jsonl") }
         var pendingSchedule: URL { home.appending(path: "Library/Application Support/Backup Monitor/reload-pending-\(Paths.backupJob)") }
     }
@@ -31,6 +33,7 @@ enum Paths {
     static var lastFinish: URL { scoped.lastFinish }
     static var lastCheck: URL { scoped.lastCheck }
     static var lastPrune: URL { scoped.lastPrune }
+    static var currentPhase: URL { scoped.currentPhase }
     static var currentRun: URL { scoped.currentRun }
     static let runningLock = home.appending(path: "Library/Logs/restic-data/.running")
 

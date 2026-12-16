@@ -1,6 +1,101 @@
 import Foundation
 import Observation
 
+struct CurrentPhase: Decodable, Equatable, Sendable {
+    enum Phase: String, CaseIterable, Decodable, Sendable {
+        case mirror, backup, forget, prune, stats, check
+        case restoreTest = "restore-test"
+
+        var label: String {
+            switch self {
+            case .mirror: "Mirroring configs"
+            case .backup: "Checking files"
+            case .forget: "Snapshot saved · Cleaning up"
+            case .prune: "Snapshot saved · Compressing repository"
+            case .stats: "Measuring storage"
+            case .check: "Checking repository integrity"
+            case .restoreTest: "Running restore test"
+            }
+        }
+    }
+
+    let phase: Phase
+    let startedAt: Date
+
+    func elapsed(at now: Date) -> TimeInterval { max(0, now.timeIntervalSince(startedAt)) }
+
+    static func read(from url: URL, lastStart: Date?) -> Self? {
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .secondsSince1970
+        guard let data = try? Data(contentsOf: url), let marker = try? decoder.decode(Self.self, from: data),
+              marker.startedAt.timeIntervalSince1970 > 0,
+              lastStart.map({ marker.startedAt.timeIntervalSince($0) >= -5 }) ?? true else { return nil }
+        return marker
+    }
+}
+
+/// The byte offset ends at the last newline. A partial UTF-8 sequence or line is read
+/// again on the next append. Sample both edges to detect truncate-and-regrow writes.
+struct StatusLogCursor: Sendable {
+    private var inode: ino_t = 0
+    private var birth = (0, 0)
+    private var modified = (0, 0)
+    private var size = -1
+    private var prefix = Data()
+    private var tail = Data()
+    private(set) var parsedOffset = 0
+    private(set) var parsedNonEmptyLineCount = 0
+
+    struct Update: Sendable {
+        let cursor: StatusLogCursor
+        let appending: Bool
+        let records: [RunRecord]
+    }
+
+    func read(_ url: URL) throws -> Update? {
+        let file: FileHandle
+        do {
+            file = try FileHandle(forReadingFrom: url)
+        } catch CocoaError.fileNoSuchFile, CocoaError.fileReadNoSuchFile {
+            return size == -1 ? nil : Update(cursor: StatusLogCursor(), appending: false, records: [])
+        }
+        defer { try? file.close() }
+        var info = stat()
+        guard fstat(file.fileDescriptor, &info) == 0, info.st_size >= 0 else { throw CocoaError(.fileReadUnknown) }
+        let length = Int(info.st_size)
+        let created = (info.st_birthtimespec.tv_sec, info.st_birthtimespec.tv_nsec)
+        let changed = (info.st_mtimespec.tv_sec, info.st_mtimespec.tv_nsec)
+        let sameFile = info.st_ino == inode && created == birth
+        if sameFile && length == size && changed == modified { return nil }
+
+        func bytes(at offset: Int, count: Int) throws -> Data {
+            guard count > 0 else { return Data() }
+            try file.seek(toOffset: UInt64(offset))
+            guard let data = try file.read(upToCount: count), data.count == count else { throw CocoaError(.fileReadUnknown) }
+            return data
+        }
+
+        let append = try sameFile && parsedOffset > 0 && length > size
+            && bytes(at: 0, count: prefix.count) == prefix
+            && bytes(at: parsedOffset - tail.count, count: tail.count) == tail
+        var next = append ? self : StatusLogCursor()
+        next.inode = info.st_ino
+        next.birth = created
+        next.modified = changed
+        next.size = length
+
+        let data = try bytes(at: next.parsedOffset, count: length - next.parsedOffset)
+        let complete = data.prefix((data.lastIndex(of: 10) ?? -1) + 1)
+        let text = String(decoding: complete, as: UTF8.self)
+        let records = RunRecord.parseLines(text, startingIndex: next.parsedNonEmptyLineCount)
+        next.parsedNonEmptyLineCount += text.split(separator: "\n").count
+        next.parsedOffset += complete.count
+        next.prefix.append(complete.prefix(64 - next.prefix.count))
+        next.tail = Data((next.tail + complete.suffix(64)).suffix(64))
+        return Update(cursor: next, appending: append, records: records)
+    }
+}
+
 /// Everything the app shows, refreshed every 10 seconds from the log files and launchd.
 @MainActor @Observable
 final class BackupModel {
@@ -9,6 +104,9 @@ final class BackupModel {
     private(set) var runs: [RunRecord] = []
     private var parsedLines: [RunRecord] = []
     private var statusSignature: String?
+    @ObservationIgnored private var logCursor = StatusLogCursor()
+    @ObservationIgnored private var refreshRequest = 0
+    private(set) var currentPhase: CurrentPhase?
     private(set) var lastSuccess: Date?
     private(set) var lastStart: Date?
     private(set) var lastFinish: Date?
@@ -31,6 +129,7 @@ final class BackupModel {
         if startError != nil { return .schedule }
         if issues.contains(where: { [.check, .restoreTest].contains($0.kind) }) { return .security }
         if schedulePending || !backupJob.loaded || !watchdogJob.loaded { return .schedule }
+        if (lastBackupRun?.outcome == .warn && lastSavedIncomplete) || issues.contains(where: { $0.kind == .other }) { return .activity }
         return repoError == nil && localSnapshot != nil ? .activity : .snapshots
     }
     /// The window shows setup instead of the sections: on a Mac with no settings yet, or when
@@ -72,6 +171,9 @@ final class BackupModel {
     private(set) var auditItems: [AuditItem] = []
     private(set) var auditing = false
     private(set) var auditedAt: Date?
+    private(set) var auditFingerprint: String?
+    private var pendingAuditFingerprint: String?
+    private var auditRequest = 0
 
     private(set) var diskFree: Int64?
     /// When the running restic backup process started (from the process itself, so it is known
@@ -88,6 +190,9 @@ final class BackupModel {
         var job: @MainActor (String) async -> JobState = { await JobState.read(label: $0) }
         var startTime: @MainActor () async -> Date? = { await BackupModel.resticStartTime() }
         var snapshots: @MainActor (String) async throws -> [Snapshot] = { try await Restic.snapshots(expectedScope: $0) }
+        var audit: @MainActor (RunRecord?, Snapshot?) async -> [AuditItem] = {
+            await Audit.run(lastBackup: $0, latestSnapshot: $1)
+        }
         var stats: @MainActor (String) async throws -> RepoStats = { try await Restic.stats(expectedScope: $0) }
     }
 
@@ -108,6 +213,8 @@ final class BackupModel {
     }
 
     func refresh() async {
+        refreshRequest += 1
+        let request = refreshRequest
         let current = dependencies.loadConfig()
         if current != config { config = current }
         let scope = current.scope
@@ -121,10 +228,11 @@ final class BackupModel {
             inventory = []; repoError = nil; usePrimary()
             lastSuccess = nil; progress = nil; runStartedAt = nil
             repositoryLoadedAt = nil; repositoryAttemptAt = nil
-            statusSignature = nil; runs = []; issues = []; parsedLines = []; auditItems = []; auditedAt = nil
+            statusSignature = nil; runs = []; issues = []; parsedLines = []
+            currentPhase = nil; logCursor = StatusLogCursor()
             startError = nil; recoveryMessage = nil
         }
-        let token = generation
+        invalidateAuditIfNeeded(for: current)
         var cached = CachedRepoStats.load(from: paths.statsCache)
         if let cached { applyCache(cached) }
         let successMarker = Self.readEpoch(paths.lastSuccess)
@@ -133,18 +241,18 @@ final class BackupModel {
         lastFinish = Self.readEpoch(paths.lastFinish)
         lastCheckMonth = Self.readText(paths.lastCheck)
         lastPruneDay = Self.readText(paths.lastPrune)
-        // status.log only changes a few times an hour; parse it only then.
-        let attributes = try? FileManager.default.attributesOfItem(atPath: paths.statusLog.path(percentEncoded: false))
-        let signature = "\((attributes?[.size] as? Int) ?? -1)-\((attributes?[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0)"
-        if signature != statusSignature && statusSignature != "synthetic" {
-            // Lossy decode: one malformed byte must not hide every run.
-            let text = (try? Data(contentsOf: paths.statusLog)).map { String(decoding: $0, as: UTF8.self) } ?? ""
-            let parsed = await Task.detached { RunRecord.parseLines(text) }.value
-            guard token == generation else { return }
-            parsedLines = parsed
-            statusSignature = signature
+        let cursor = logCursor
+        let url = paths.statusLog
+        if statusSignature != "synthetic" {
+            let update = await Task.detached { try? cursor.read(url) }.value
+            guard request == refreshRequest, statusSignature != "synthetic" else { return }
+            if let update {
+                logCursor = update.cursor
+                if update.appending { parsedLines.append(contentsOf: update.records) }
+                else { parsedLines = update.records }
+            }
             // A measurement may have been written while parsing a long log.
-            if cached == nil {
+            if cached == nil && update != nil {
                 cached = CachedRepoStats.load(from: paths.statsCache)
                 if let cached { applyCache(cached) }
             }
@@ -152,10 +260,10 @@ final class BackupModel {
         if cached == nil { applyDailySize() }
         let demo = SnapshotRunner.outputDirectory != nil && CommandLine.arguments.contains("--portfolio")
         let watchdog = demo ? JobState(loaded: true) : await dependencies.job(Paths.watchdogJob)
-        guard token == generation else { return }
+        guard request == refreshRequest else { return }
         let wasBackingUp = isBackingUp
         let job = demo ? JobState(loaded: true) : await dependencies.job(Paths.backupJob)
-        guard token == generation else { return }
+        guard request == refreshRequest else { return }
         watchdogJob = watchdog
         backupJob = job
         if job.running { startError = nil }
@@ -163,9 +271,12 @@ final class BackupModel {
         let latest = Array(RunRecord.markInterrupted(parsedLines, backupRunning: isBackingUp).reversed())
         if latest != runs { runs = latest; issues = Self.unresolved(latest) }
         lastSuccess = Self.successDate(marker: successMarker, runs: latest)
-        progress = isBackingUp ? LiveProgress.read(from: paths.currentRun, startedAt: lastStart) : nil
+        currentPhase = isBackingUp ? CurrentPhase.read(from: paths.currentPhase, lastStart: lastStart) : nil
+        let checkingFiles = currentPhase == nil || currentPhase?.phase == .backup
+        progress = isBackingUp && checkingFiles
+            ? LiveProgress.read(from: paths.currentRun, startedAt: currentPhase?.startedAt ?? lastStart) : nil
         let started = isBackingUp ? await dependencies.startTime() : nil
-        guard token == generation else { return }
+        guard request == refreshRequest else { return }
         runStartedAt = started
         diskFree = (try? paths.home.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey]))?
             .volumeAvailableCapacityForImportantUsage
@@ -209,6 +320,9 @@ final class BackupModel {
 
     private func applyCache(_ cached: CachedRepoStats, fromDisk: Bool = true) {
         if fromDisk, statsSource == .cache("manual"), let measured = statsMeasuredAt, cached.measuredAt < measured { return }
+        if fromDisk, cached.source == "scheduled", cached.measuredAt > (statsMeasuredAt ?? .distantPast) {
+            statsError = nil
+        }
         let source = StatsSource.cache(cached.source)
         guard stats != cached.repoStats || statsMeasuredAt != cached.measuredAt || statsSource != source else { return }
         stats = cached.repoStats
@@ -249,7 +363,8 @@ final class BackupModel {
                 try Task.checkCancellation()
                 let totals = try await dependencies.stats(scope)
                 guard token == generation, !Task.isCancelled else { return }
-                let measurement = CachedRepoStats(measuredAt: dependencies.now(), source: "manual", repoStats: totals)
+                let measuredAt = Date(timeIntervalSince1970: floor(dependencies.now().timeIntervalSince1970))
+                let measurement = CachedRepoStats(measuredAt: measuredAt, source: "manual", repoStats: totals)
                 try measurement.save(to: url)
                 applyCache(measurement, fromDisk: false)
             } catch {
@@ -267,15 +382,40 @@ final class BackupModel {
         refreshingStats = false
     }
 
+    @discardableResult
+    private func invalidateAuditIfNeeded(for current: BackupConfig) -> String {
+        let fingerprint = Audit.fingerprint(for: current, configDir: paths.configDir)
+        if let previous = pendingAuditFingerprint ?? auditFingerprint, previous != fingerprint {
+            auditRequest += 1
+            pendingAuditFingerprint = nil
+            auditing = false
+            auditItems = []
+            auditedAt = nil
+            auditFingerprint = nil
+        }
+        return fingerprint
+    }
+
     func runAudit() async {
+        let fingerprint = invalidateAuditIfNeeded(for: dependencies.loadConfig())
         guard !auditing else { return }
         auditing = true
+        pendingAuditFingerprint = fingerprint
+        let request = auditRequest
         let token = generation
-        let items = await Audit.run(lastBackup: lastBackupRun, latestSnapshot: localSnapshot)
-        guard token == generation else { auditing = false; return }
+        defer {
+            if request == auditRequest {
+                pendingAuditFingerprint = nil
+                auditing = false
+            }
+        }
+        let items = await dependencies.audit(lastBackupRun, localSnapshot)
+        guard token == generation, request == auditRequest, !Task.isCancelled,
+              fingerprint == invalidateAuditIfNeeded(for: dependencies.loadConfig()),
+              !items.isEmpty, Audit.currentItems(items, fingerprint: fingerprint).count == items.count else { return }
         auditItems = items
-        auditedAt = .now
-        auditing = false
+        auditedAt = dependencies.now()
+        auditFingerprint = fingerprint
     }
 
     /// A backup is running when launchd says the job is running (the lock alone can be stale).
@@ -308,7 +448,10 @@ final class BackupModel {
     nonisolated static func unresolved(_ runs: [RunRecord]) -> [RunRecord] {
         var seen = Set<RunRecord.Kind>()
         var unresolved: [RunRecord] = []
-        for run in runs where [.backup, .configs, .cleanup, .check, .restoreTest].contains(run.kind) {
+        // Only heartbeat events may occupy the .other slot. Unlock and notification
+        // events must never clear an outstanding external check-in failure.
+        for run in runs where [.backup, .configs, .cleanup, .check, .restoreTest].contains(run.kind)
+            || (run.kind == .other && (run.detail == "heartbeat" || run.detail.hasPrefix("heartbeat "))) {
             guard [.fail, .warn, .ok].contains(run.shownOutcome), seen.insert(run.kind).inserted else { continue }
             if run.shownOutcome != .ok { unresolved.append(run) }
         }
@@ -333,6 +476,9 @@ final class BackupModel {
         if schedulePending { return Setup.pendingMessage }
         if lastBackupRun?.outcome == .warn && lastSavedIncomplete {
             return "Backup incomplete. Some files could not be read. Review Activity for details."
+        }
+        if issues.contains(where: { $0.kind == .other }) {
+            return "External check-in failed. Review Activity or Settings."
         }
         if repoError != nil { return "Repository refresh failed. Check Snapshots." }
         if lastSuccess != nil && repositoryLoadedAt != nil && localSnapshot == nil {

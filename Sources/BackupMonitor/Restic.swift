@@ -147,18 +147,12 @@ enum Restic {
         return decoder
     }()
 
-    /// restic writes RFC 3339 with up to nanosecond fractions.
+    // Immutable, Sendable format styles accept RFC 3339 offsets and up to nine fractional digits.
+    private static let fractional = Date.ISO8601FormatStyle(includingFractionalSeconds: true)
+    private static let wholeSeconds = Date.ISO8601FormatStyle()
+
     static func parseDate(_ text: String) -> Date? {
-        let fractional = ISO8601DateFormatter()
-        fractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        if let date = fractional.date(from: text) { return date }
-        // Trim nanoseconds to milliseconds, which ISO8601DateFormatter accepts.
-        if let dot = text.firstIndex(of: "."),
-           let zone = text[dot...].firstIndex(where: { $0 == "+" || $0 == "-" || $0 == "Z" }) {
-            let digits = text[text.index(after: dot)..<zone].prefix(3)
-            if let date = fractional.date(from: String(text[..<dot]) + "." + digits + String(text[zone...])) { return date }
-        }
-        return ISO8601DateFormatter().date(from: text)
+        try? (text.contains(".") ? fractional : wholeSeconds).parse(text)
     }
 
     static func run(_ arguments: [String], source: LocalArchive? = nil, expectedScope: String? = nil) async throws -> Data {

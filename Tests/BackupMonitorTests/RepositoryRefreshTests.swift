@@ -31,6 +31,7 @@ struct RepositoryRefreshTests {
                                totalBlobCount: 6, snapshotsCount: 2)
         var snapshotGate: Gate?
         var statsGate: Gate?
+        var auditGate: Gate?
         var failSnapshots = false
         var failStats = false
         var paths: Paths.Scoped { Paths.Scoped(home: home, scope: config.scope) }
@@ -54,6 +55,12 @@ struct RepositoryRefreshTests {
                     await self.snapshotGate?.pause()
                     if self.failSnapshots { throw Restic.Failure.command("Inventory offline") }
                     return result
+                },
+                audit: { _, _ in
+                    let fingerprint = Audit.fingerprint(for: self.config, configDir: self.paths.configDir)
+                    let item = AuditItem(id: "sample", title: "Sample", status: .pass, detail: "Test")
+                    await self.auditGate?.pause()
+                    return Audit.stamped([item], fingerprint: fingerprint)
                 },
                 stats: { scope in
                     self.statsCalls.append(scope)
@@ -84,6 +91,164 @@ struct RepositoryRefreshTests {
         let deadline = ContinuousClock.now + .seconds(5)
         while !ready() && ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(1)) }
         try #require(ready())
+    }
+
+    @Test func phaseTracksJobAndScopeWithoutReplayingStaleProgress() async throws {
+        let box = try Fixture()
+        let model = box.model()
+        try box.writeLog()
+        let paths = box.paths
+        try "1000".write(to: paths.lastStart, atomically: true, encoding: .utf8)
+        try Data(#"{"message_type":"status","percent_done":0.25}"#.utf8).write(to: paths.currentRun)
+        func writePhase(_ phase: String, epoch: Int = 1000) throws {
+            try Data(#"{"phase":"\#(phase)","startedAt":\#(epoch)}"#.utf8).write(to: paths.currentPhase)
+        }
+        try writePhase("backup")
+        await model.refresh()
+        #expect(model.currentPhase == nil && model.progress == nil)
+        box.running = true
+        for phase in CurrentPhase.Phase.allCases {
+            try writePhase(phase.rawValue, epoch: 995)
+            await model.refresh()
+            #expect(model.currentPhase?.phase == phase)
+            #expect((model.progress != nil) == (phase == .backup))
+        }
+        try writePhase("backup", epoch: 994)
+        await model.refresh()
+        #expect(model.currentPhase == nil)
+        try writePhase("invalid")
+        await model.refresh()
+        #expect(model.currentPhase == nil)
+        try Data("{".utf8).write(to: paths.currentPhase)
+        await model.refresh()
+        #expect(model.currentPhase == nil)
+        try writePhase("stats")
+        await model.refresh()
+        #expect(model.currentPhase?.phase == .stats)
+        box.running = false
+        await model.refresh()
+        #expect(model.currentPhase == nil)
+        box.running = true
+        await model.refresh()
+        box.config.host = "other-mac"
+        await model.refresh()
+        #expect(model.currentPhase == nil)
+    }
+
+    @Test func incrementalLogParsesOnlyCompleteNewRecords() async throws {
+        let box = try Fixture()
+        let model = box.model()
+        try FileManager.default.createDirectory(at: box.paths.logDir, withIntermediateDirectories: true)
+        let log = box.paths.statusLog
+        let initial = "2026-10-07 11:10 WARN heartbeat delivery failed\n\nmalformed\n"
+        let partial = "2026-10-07 11:11 OK   check 17%  3s"
+        try Data((initial + partial).utf8).write(to: log)
+        let first = try #require(try StatusLogCursor().read(log))
+        #expect(first.cursor.parsedOffset == initial.utf8.count)
+        #expect(first.cursor.parsedNonEmptyLineCount == 2)
+        #expect(try first.cursor.read(log) == nil)
+        await model.refresh()
+        #expect(model.runs.map(\.id) == ["line-0"])
+        #expect(model.attention == "External check-in failed. Review Activity or Settings.")
+        #expect(model.attentionSection == .activity)
+        let writer = try FileHandle(forWritingTo: log)
+        defer { try? writer.close() }
+        try writer.seekToEnd()
+        let extra = "\n2026-10-07 11:12 INFO unlock removed 1 stale lock(s)\n2026-10-07 11:13 OK   heartbeat"
+        try writer.write(contentsOf: Data(extra.utf8))
+        let appended = try #require(try first.cursor.read(log))
+        #expect(appended.appending)
+        #expect(appended.records.map(\.id) == ["line-2", "line-3"])
+        #expect(appended.records.first?.checkSubset == "17%")
+        await model.refresh()
+        #expect(model.runs.map(\.id) == ["line-3", "line-2", "line-0"])
+        #expect(model.issues.count == 1)
+        try writer.write(contentsOf: Data("\n".utf8))
+        await model.refresh()
+        #expect(model.issues.isEmpty)
+        #expect(model.runs == Array(RunRecord.parseLines(initial + partial + extra).reversed()))
+        #expect(Set(model.runs.map(\.id)).count == 4)
+    }
+
+    @Test func logTruncationRotationReplacementAndScopeChange() async throws {
+        let box = try Fixture()
+        let model = box.model()
+        try box.writeLog()
+        let log = box.paths.statusLog
+        await model.refresh()
+        let short = "2026-10-07 11:14 OK   check 4%  1s\n"
+        let long = "2026-10-07 11:15 OK   check 8%  4s\n" + short
+        let file = try FileHandle(forWritingTo: log)
+        defer { try? file.close() }
+        try file.truncate(atOffset: 0)
+        try file.write(contentsOf: Data(short.utf8))
+        await model.refresh()
+        #expect(model.runs.map(\.id) == ["line-0"])
+        try file.truncate(atOffset: 0)
+        try file.write(contentsOf: Data(long.utf8))
+        await model.refresh()
+        #expect(model.runs.last?.checkSubset == "8%")
+        try FileManager.default.moveItem(at: log, to: box.home.appending(path: "old.log"))
+        try Data((short + long).utf8).write(to: log)
+        await model.refresh()
+        #expect(model.runs == Array(RunRecord.parseLines(short + long).reversed()))
+        try Data((long + short).utf8).write(to: log, options: .atomic)
+        await model.refresh()
+        #expect(model.runs == Array(RunRecord.parseLines(long + short).reversed()))
+        box.config.repository = "new-repo"
+        try FileManager.default.createDirectory(at: box.paths.logDir, withIntermediateDirectories: true)
+        try Data(short.utf8).write(to: box.paths.statusLog)
+        await model.refresh()
+        #expect(model.runs == RunRecord.parseLines(short))
+        try FileManager.default.removeItem(at: box.paths.statusLog)
+        await model.refresh()
+        #expect(model.runs.isEmpty)
+    }
+
+    @Test func auditInvalidationRejectsLateResultsEvenAfterRevertingAnEdit() async throws {
+        let box = try Fixture()
+        let model = box.model()
+        await model.runAudit()
+        #expect(model.auditItems.count == 1 && model.auditedAt == box.now)
+        let gate = Gate()
+        box.auditGate = gate
+        let stale = Task { await model.runAudit() }
+        try await waitUntil { gate.waiting }
+        try FileManager.default.createDirectory(at: box.paths.configDir, withIntermediateDirectories: true)
+        let flag = box.paths.configDir.appending(path: "enable-heartbeat-" + box.config.scope)
+        try Data().write(to: flag)
+        await model.refresh()
+        #expect(model.auditItems.isEmpty && model.auditFingerprint == nil && model.auditedAt == nil)
+        #expect(!model.auditing)
+        try FileManager.default.removeItem(at: flag)
+        await model.refresh()
+        gate.release()
+        await stale.value
+        #expect(model.auditItems.isEmpty && model.auditedAt == nil)
+        box.auditGate = nil
+        await model.runAudit()
+        #expect(model.auditFingerprint == Audit.fingerprint(for: box.config, configDir: box.paths.configDir))
+        box.config.checkSubset = "3%"
+        await model.refresh()
+        #expect(model.auditItems.isEmpty && model.auditedAt == nil)
+    }
+
+    @Test func scheduledMeasurementClearsManualErrorOnlyWhenNewer() async throws {
+        let box = try Fixture()
+        let model = box.model()
+        box.now.addTimeInterval(0.75)
+        await model.refreshStats().value
+        let measured = try #require(model.statsMeasuredAt)
+        #expect(measured.timeIntervalSince1970 == floor(box.now.timeIntervalSince1970))
+        #expect(measured == CachedRepoStats.load(from: box.paths.statsCache)?.measuredAt)
+        box.failStats = true
+        await model.refreshStats().value
+        for delta in [0.0, 1.0] {
+            try CachedRepoStats(measuredAt: measured.addingTimeInterval(delta), source: "scheduled",
+                                repoStats: box.totals).save(to: box.paths.statsCache)
+            await model.refresh()
+            #expect((model.statsError == nil) == (delta > 0))
+        }
     }
 
     @Test func emptyAndPartialResults() throws {
