@@ -198,10 +198,11 @@ struct RestoreView: View {
             snapshotID = model.requestedSnapshotID
             model.requestedSnapshotID = nil
             history = DirectoryHistory(start?.directory ?? root)
-            if let path = model.revealPath {
+            if let rawPath = model.revealPath {
+                let target = Self.revealTarget(for: rawPath)
                 model.revealPath = nil
-                history = DirectoryHistory((path as NSString).deletingLastPathComponent)
-                pendingPath = path
+                history = DirectoryHistory(target.directory)
+                pendingPath = target.selection
             }
         }
         .onChange(of: source) {
@@ -252,10 +253,19 @@ struct RestoreView: View {
         history.open(directory)
     }
 
-    private func reveal(_ path: String, source: Snapshot) {
-        open((path as NSString).deletingLastPathComponent)
-        if loadedKey == locationKey, loadedKey?.id == source.id { selection = [path] }
-        else { pendingPath = path }
+    nonisolated static func revealTarget(for rawPath: String) -> (directory: String, selection: String?) {
+        let path = Restic.normalizePath(rawPath)
+        if path == "/" { return ("/", nil) }
+        return ((path as NSString).deletingLastPathComponent, path)
+    }
+
+    private func reveal(_ rawPath: String, source: Snapshot) {
+        let target = Self.revealTarget(for: rawPath)
+        open(target.directory)
+        if let selection = target.selection {
+            if loadedKey == locationKey, loadedKey?.id == source.id { self.selection = [selection] }
+            else { pendingPath = selection }
+        }
     }
 
     private func load() async {

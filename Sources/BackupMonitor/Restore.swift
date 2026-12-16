@@ -77,11 +77,16 @@ extension Restic {
         return (result, output)
     }
 
+    nonisolated static func normalizePath(_ path: String) -> String {
+        var normalized = path
+        while normalized.count > 1 && normalized.hasSuffix("/") { normalized.removeLast() }
+        return normalized
+    }
+
     /// The immediate children of `directory` in a snapshot. `exists` is false when the snapshot
     /// does not contain the folder, which restic reports as an empty listing.
     static func list(_ snapshot: Snapshot, directory: String) async throws -> (exists: Bool, children: [SnapshotNode]) {
-        var directory = directory
-        while directory.count > 1 && directory.hasSuffix("/") { directory.removeLast() }
+        let directory = normalizePath(directory)
         let data = try await run(["ls", snapshot.id, directory], source: snapshot.source)
         try Task.checkCancellation()
         var exists = directory == "/"
@@ -89,7 +94,7 @@ extension Restic {
         for line in String(decoding: data, as: UTF8.self).split(separator: "\n") where line.contains("\"message_type\":\"node\"") {
             let node = try decoder.decode(SnapshotNode.self, from: Data(line.utf8))
             if node.path == directory { exists = true }
-            if (node.path as NSString).deletingLastPathComponent == directory { children.append(node) }
+            if node.path != directory && (node.path as NSString).deletingLastPathComponent == directory { children.append(node) }
         }
         return (exists, children)
     }

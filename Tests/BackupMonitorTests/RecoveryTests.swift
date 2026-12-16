@@ -411,7 +411,7 @@ import Testing
         #expect(versions.first { $0.size == 42 }?.snapshots.map(\.id) == ["s0", "s2"])
         #expect(versions.first { $0.size == 11 }?.snapshots.map(\.id) == ["s21"])
         let calls = try String(contentsOf: folder.appending(path: "calls"), encoding: .utf8).split(separator: "\n")
-        #expect(calls.count == 2 && calls.allSatisfy { $0.hasSuffix(#"/a\[1\]"#) })
+        #expect(calls.count == 2 && calls.allSatisfy { $0.hasSuffix(#"-- /a\[1\]"#) })
     }
 
     @Test func successfulRootListingNeedsNoRootNode() async throws {
@@ -421,6 +421,7 @@ import Testing
         let source = try snapshot(in: folder, script: #"""
         case "$7" in
             /|/home)
+              echo '{"message_type":"node","name":"/","path":"/","type":"dir","mtime":"2026-01-01T00:00:00Z"}'
               echo '{"message_type":"node","name":"home","path":"/home","type":"dir","mtime":"2026-01-01T00:00:00Z"}'
               echo '{"message_type":"node","name":"file","path":"/home/file","type":"file","mtime":"2026-01-01T00:00:00Z"}' ;;
             /missing) ;;
@@ -436,6 +437,26 @@ import Testing
         #expect(try await Restic.list(empty, directory: "/").exists)
         let failure = try snapshot(in: folder, script: "exit 1")
         await #expect(throws: Restic.Failure.self) { _ = try await Restic.list(failure, directory: "/") }
+    }
+
+    @Test func trailingSlashDiffDirectoryResolvesToNodeID() async throws {
+        let folder = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        try RestoreJob.reserve(folder)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let source = try snapshot(in: folder, script: #"""
+        [ "$7" = /home/docs ] || exit 3
+        echo '{"message_type":"node","name":"docs","path":"/home/docs","type":"dir","mtime":"2026-01-01T00:00:00Z"}'
+        echo '{"message_type":"node","name":"dirA","path":"/home/docs/dirA","type":"dir","mtime":"2026-01-01T00:00:00Z"}'
+        """#)
+        let removedDir = DiffChange(path: "/home/docs/dirA/", modifier: "-")
+        let target = RestoreView.revealTarget(for: removedDir.path)
+        #expect(target.directory == "/home/docs")
+        #expect(target.selection == "/home/docs/dirA")
+        let listing = try await Restic.list(source, directory: target.directory)
+        #expect(listing.exists)
+        #expect(listing.children.contains { $0.id == target.selection })
+        let rootTarget = RestoreView.revealTarget(for: "/")
+        #expect(rootTarget.directory == "/" && rootTarget.selection == nil)
     }
 
     @Test func unavailableSelectionAndDiffActionsNeverSubstituteLatest() {

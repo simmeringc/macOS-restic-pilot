@@ -144,7 +144,7 @@ private struct SnapshotDetail: View {
 
     private func browse(_ source: Snapshot, path: String? = nil) {
         model.requestedSnapshotID = source.id
-        model.revealPath = path
+        model.revealPath = path.map(Restic.normalizePath)
         model.requestedSection = .restore
     }
 

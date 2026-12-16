@@ -99,7 +99,7 @@ struct SnapshotSearch: View {
                                     Label("Deleted", systemImage: "trash").font(.caption).foregroundStyle(.orange)
                                 }
                             }
-                            Text("First seen \(Format.clock(item.firstSeen)) · Last seen \(Format.clock(item.lastSeen)) · \(item.snapshots.count) snapshots")
+                            Text("First seen \(Format.clock(item.firstSeen)) · Last seen \(Format.clock(item.lastSeen)) · \(item.snapshots.count) snapshot\(item.snapshots.count == 1 ? "" : "s")")
                                 .font(.caption).foregroundStyle(.secondary)
                         }
                     }.buttonStyle(.plain)
@@ -164,7 +164,7 @@ extension Restic {
         }
         let args = ["find", "--json", "--no-lock", "--ignore-case"] + snapshots.flatMap { ["--snapshot", $0.id] }
         let result = await Shell.run(first.source?.binary ?? Paths.resticWrapper.path,
-                                     (first.source?.options ?? []) + args + [pattern],
+                                     (first.source?.options ?? []) + args + ["--", pattern],
                                      environment: scope.map { ["BM_EXPECTED_SCOPE": $0] } ?? [:])
         try Task.checkCancellation()
         // A forgotten snapshot can produce an "Ignoring" warning with exit status zero.
