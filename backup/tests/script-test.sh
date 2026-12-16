@@ -11,6 +11,7 @@ ok() { print -r -- "ok    $*"; (( pass++ )) || true; }
 fail() { print -r -- "FAIL  $*"; exit 1; }
 
 export HOME=$T/home BACKUP_MONITOR_CONFIG_DIR=$T/home/.config/backup-monitor TMPDIR=$T
+unset PHASE_LOG
 mkdir -p "$HOME/.local/bin" "$BACKUP_MONITOR_CONFIG_DIR" "$HOME/Library/Logs/restic-data"
 export PATH="$HOME/.local/bin:$PATH"
 # Control the busy check without querying live processes.
@@ -176,10 +177,16 @@ if [[ $3 == "$FAIL_ITEM" ]]; then
 fi
 print -r -- "mock-$3"
 MOCK
-sed 's|/usr/bin/caffeinate -i ||g' "$SRC/bin/restic-data-backup" > "$BIN_DIR/restic-data-backup"
+sed 's|/usr/bin/caffeinate -i ||g; s|/usr/bin/security|"$HOME/.local/bin/security"|g' "$SRC/bin/restic-data-backup" > "$BIN_DIR/restic-data-backup"
 cat > "$BIN_DIR/mock-restic" <<'MOCK'
 #!/bin/zsh
 print -r -- "$RESTIC_REPOSITORY $*" >> "$HOME/commands"
+if [[ -n $PHASE_LOG ]]; then
+  case $1 in
+    backup|forget|prune|stats|check) "$HOME/.local/bin/capture-phase" "$1" ;;
+    unlock) [[ ! -e "$HOME/stale-lock" ]] || rm -f "$PHASE_LOG/current-phase" ;; # require a fresh marker on retry
+  esac
+fi
 case $1 in
   credentials)
     case $RESTIC_REPOSITORY in
@@ -552,5 +559,48 @@ MODE=check-fail "$BIN_DIR/restic-data-backup" || fail "backup run failed when ch
 grep -q 'FAIL check 5%  "Fatal: repository contains errors"' "$LOG/status.log" || fail "check failure reason missing or picked retry noise: $(<"$LOG/status.log")"
 grep -q '^Backup check failed|Fatal: repository contains errors\. Details in restic-' "$CALLS" || fail "check alert reason missing: $(<"$CALLS")"
 ok "monthly check clears stale locks and surfaces the real error without retry noise"
+
+# Inspect the exact marker visible to each child, including a second backup attempt.
+reset_day
+rm -f "$LOG/last-check" "$LOG/check-attempt" "$LOG/last-restore-test" "$LOG/restore-test-attempt"
+export PHASE_LOG="$LOG"
+cat > "$BIN_DIR/capture-phase" <<'MOCK'
+#!/bin/zsh
+file="$PHASE_LOG/current-phase"
+if [[ -f "$file" && $(wc -l < "$file") -eq 1 ]] &&
+   /usr/bin/jq -se --arg step "$1" --argjson start "$(<"$PHASE_LOG/last-start")" --argjson end "$(date +%s)" '
+     length == 1 and .[0].phase == $step and
+     (.[0].startedAt | type == "number" and floor == . and . >= $start and . <= $end)
+   ' "$file" >/dev/null; then
+  print -r -- "$1" >> "$HOME/phases"
+else
+  print -r -- "invalid-$1" >> "$HOME/phases"
+fi
+MOCK
+for step in configs restore-test; do
+  print -r -- '#!/bin/zsh' > "$BIN_DIR/restic-data-$step"
+  print -r -- '"$HOME/.local/bin/capture-phase" '"${step/configs/mirror}" >> "$BIN_DIR/restic-data-$step"
+done
+chmod +x "$BIN_DIR"/{capture-phase,restic-data-configs,restic-data-restore-test}
+mkdir "$HOME/mirror"
+print -r -- 'MIRROR_DIR="$HOME/mirror"' >> "$BM_CONFIG"
+: > "$HOME/stale-lock"
+MODE=stale-lock "$BIN_DIR/restic-data-backup"
+[[ $(paste -sd ' ' "$HOME/phases") == "mirror backup backup forget prune stats check restore-test" ]] ||
+  fail "wrong phases: $(<"$HOME/phases")"
+[[ ! -e "$LOG/current-phase" ]] || fail "phase survived successful exit"
+ok "all seven phases and a retry publish a timestamped marker, cleared on success"
+
+MODE=live-lock "$BIN_DIR/restic-data-backup" && fail "expected backup failure" || rc=$?
+[[ $rc == 11 && ! -e "$LOG/current-phase" ]] || fail "phase survived failed exit"
+ok "a failed backup removes its phase"
+
+mkdir "$HOME/Library/Logs/restic-data/.running"
+marker='{"phase":"check","startedAt":1234567890}'
+print -r -- "$marker" > "$LOG/current-phase"
+MOCK_BUSY=yes "$BIN_DIR/restic-data-backup"
+[[ $(tail -1 "$LOG/status.log") == *"SKIP previous run still going" && $(<"$LOG/current-phase") == "$marker" ]] ||
+  fail "skipped invocation disturbed the lock owner's phase"
+ok "a concurrent skip preserves the active phase"
 
 print "$pass script checks passed"

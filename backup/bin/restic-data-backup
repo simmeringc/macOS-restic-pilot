@@ -87,7 +87,20 @@ if ! mkdir "$LOCK" 2>/dev/null; then
   if pgrep -f "$RESTIC_BUSY" >/dev/null; then line "SKIP previous run still going"; exit 0; fi
   rmdir "$LOCK" 2>/dev/null; mkdir "$LOCK" || exit 1
 fi
-trap 'rmdir "$LOCK" 2>/dev/null; date +%s > "$LOGDIR/last-finish"' EXIT
+# Only the lock owner may clear the active phase, including on early failures.
+trap 'rm -f "$LOGDIR/current-phase"; rmdir "$LOCK" 2>/dev/null; date +%s > "$LOGDIR/last-finish"' EXIT
+
+# Phase reporting is best effort. Never leave the previous step visible on a write error.
+set_phase() {
+  local tmp epoch
+  if tmp=$(mktemp "$LOGDIR/.current-phase.XXXXXX") && epoch=$(date +%s) &&
+     printf '{"phase":"%s","startedAt":%s}\n' "$1" "$epoch" > "$tmp" &&
+     mv -f "$tmp" "$LOGDIR/current-phase"; then
+    return 0
+  fi
+  [[ -z "$tmp" ]] || rm -f "$tmp"
+  rm -f "$LOGDIR/current-phase"
+}
 
 # What gets backed up: one folder per line in the shared paths file (also read by Restic Pilot),
 # relative to the home folder. "." is the whole home folder.
@@ -114,6 +127,7 @@ if [[ "${PATHS[*]}" == "$HOME" ]]; then line "START backup home"; else line "STA
 # Config files first, so this run's backup carries the fresh copy. A failure is reported
 # but does not stop the backup.
 if [[ -n "$MIRROR_DIR" ]]; then
+  set_phase mirror
   header "config mirror"
   if "$BIN_DIR/restic-data-configs" >> "$FULL" 2>&1; then
     mirrored=$(/usr/bin/find "$MIRROR_DIR" -type f | wc -l | tr -d ' ')
@@ -127,11 +141,12 @@ fi
 # Live progress for Restic Pilot: restic writes a JSON status line every 5 s.
 header "backup"
 # iCloud and other online-only files stay in the cloud: reading them would download them.
-EXCLUDE_ARGS=(--exclude-caches --exclude-cloud-files --exclude "$LOGDIR/current-*.jsonl" --exclude-file "$EXCLUDES")
+EXCLUDE_ARGS=(--exclude-caches --exclude-cloud-files --exclude "$LOGDIR/current-*.jsonl" --exclude "$LOGDIR/current-phase" --exclude-file "$EXCLUDES")
 # restic writes progress to stdout and per-file errors to stderr; both are kept for the counts below.
 # --group-by host: the parent snapshot (used to skip unchanged files) is this Mac's latest one, even
 # if the folder list changed. Same grouping as forget below. Without it, a changed list rereads every file.
 run_backup() {
+  set_phase backup
   RESTIC_PROGRESS_FPS=0.2 /usr/bin/caffeinate -i "$RESTIC" backup "${PATHS[@]}" "${EXCLUDE_ARGS[@]}" --host "$RESTIC_HOST" --group-by host --json > "$LOGDIR/current-run.jsonl" 2>"$LOGDIR/current-errors.jsonl"
 }
 log_attempt() {
@@ -224,6 +239,7 @@ fi
 # measurement must leave the previous sample and its original timestamp intact.
 record_stats() {
   local stats measuredAt size tmp
+  set_phase stats
   stats=$("$RESTIC" stats --mode raw-data --json --no-lock 2>/dev/null) || return 1
   measuredAt=$(date -u '+%Y-%m-%dT%H:%M:%SZ') || return 1
   size=$(/usr/bin/jq -sr 'select(length == 1) | .[0] | objects |
@@ -264,6 +280,7 @@ prune_due() {
 
 cleanup_step() {
   local step=$1 start result code elapsed removed reason
+  set_phase "$step"
   unlock_stale || true
   header "$step"
   start=$(date +%s)
@@ -324,6 +341,7 @@ daily_cleanup
 # not every hour: each attempt downloads the whole subset and counts against the B2 download cap.
 month=$(date +%Y-%m)
 if [[ "$(cat "$LOGDIR/last-check" 2>/dev/null)" != "$month" && "$(cat "$LOGDIR/check-attempt" 2>/dev/null)" != "$today" ]]; then
+  set_phase check
   unlock_stale || true
   header "check"
   print -r -- "$today" > "$LOGDIR/check-attempt"
@@ -347,6 +365,7 @@ fi
 # Monthly: restore a few random files and compare them with the originals. A test that could
 # not run (B2 unreachable, lock held) is retried the next day, not every hour.
 if [[ "$(cat "$LOGDIR/last-restore-test" 2>/dev/null)" != "$month" && "$(cat "$LOGDIR/restore-test-attempt" 2>/dev/null)" != "$today" ]]; then
+  set_phase restore-test
   header "restore test"
   print -r -- "$today" > "$LOGDIR/restore-test-attempt"
   "$BIN_DIR/restic-data-restore-test"
