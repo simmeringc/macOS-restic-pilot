@@ -19,7 +19,7 @@
 
 ## Project skills
 
-Use shared skills by ID when relevant: `ui-ux-congruence-audit` alongside [interface.md](docs/design/interface.md) for UI work, `clear-eyes` for scoped reviews, and `autopilot` for cross-provider execution loops. This repository ships no project-local skills.
+Use shared skills by ID when relevant: `ui-ux-congruence-audit` alongside [interface.md](docs/design/interface.md) for UI work, `clear-eyes` for scoped reviews, and `app-autopilot` for cross-provider execution loops. This repository ships no project-local skills.
 
 ## Coordinate work
 
