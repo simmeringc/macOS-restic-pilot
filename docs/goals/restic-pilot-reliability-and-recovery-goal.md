@@ -29,4 +29,4 @@ Follow [2026-12-16-audit-upgrades-plan.md](../plans/archive/2026-12-16-audit-upg
 - Every frozen UI/UX contract in [interface.md](../design/interface.md) is verified by unit/model tests and builds cleanly in release mode (`swift build -c release`).
 - At `M6`, `make install` and `scripts/build-app.sh` succeed (signed with local certificate when present), both repo and bundled `install.sh status` report `Installed and current`, `Restic Pilot.app` is running, live read-only `restic-data-status` confirms healthy backups with zero stale locks, and [docs/plans/README.md](../plans/README.md) records full verified evidence.
 
-Start from the next unmet seam in [docs/plans/README.md](../plans/README.md#current-work).
+This goal was met on December 16, 2026. The results are in the [build log](../plans/archive/build-log.md).

@@ -1,12 +1,12 @@
 # Working on Restic Pilot
 
-**Native macOS backup and recovery built on `restic` and Backblaze B2 (or any restic repository).** Follow [the reliability and recovery goal](docs/goals/restic-pilot-reliability-and-recovery-goal.md) and resume from the verified checkpoint in [docs/plans/README.md](docs/plans/README.md#current-work). Documentation and command examples never authorize live repository writes, Keychain secret extraction, deployment, or release.
+**Native macOS backup and recovery built on `restic` and Backblaze B2 (or any restic repository).** Follow [the reliability and recovery goal](docs/goals/restic-pilot-reliability-and-recovery-goal.md) and check [docs/plans/README.md](docs/plans/README.md) for what's next. Documentation and command examples never authorize live repository writes, Keychain secret extraction, deployment, or release.
 
 ## Start here
 
 1. Check the Git root, branch, worktrees, staging, working tree, and scoped instructions. Keep one writer per checkout and preserve other sessions' work.
 2. Read [README.md](README.md), [docs/plans/README.md](docs/plans/README.md), [architecture.md](docs/engineering/architecture.md), and [interface.md](docs/design/interface.md) before editing. Treat `docs/plans/archive/` as historical reference only; exclude it from routine context gathering unless investigating prior decisions or regressions.
-3. Use [agent-plan.md](docs/plans/agent-plan.md) when delegating. Master (Gemini 4 Neon) owns scope, architecture, frozen contracts, serial integration, independent reviews, verification, and Git; scoped worktree executors (GPT-6.3 Astra) implement bounded vertical slices.
+3. When delegating, give each builder its own worktree and files that nobody else is changing. Someone who didn't write the code reviews each part before it's merged.
 
 ## Engineering boundaries
 
@@ -25,7 +25,7 @@ Use shared skills by ID when relevant: `ui-ux-congruence-audit` alongside [inter
 
 Index runnable goals in [docs/goals/README.md](docs/goals/README.md). Keep each goal in `docs/goals/<project>-<outcome>-goal.md` and link it bidirectionally with `docs/plans/`.
 
-Follow the [plan lifecycle](docs/plans/README.md#plan-lifecycle) for multi-step work. Record durable technical decisions once in [architecture.md](docs/engineering/architecture.md#change-control) and link to them elsewhere. Keep [docs/plans/README.md](docs/plans/README.md) as the single living milestone tracker (Master-only edits during autopilot).
+Follow [how plans work](docs/plans/README.md#how-plans-work) for work with several steps. Record durable technical decisions once in [architecture.md](docs/engineering/architecture.md#change-control) and link to them elsewhere. Keep [docs/plans/README.md](docs/plans/README.md) to about one screen.
 
 ### Isolated worktrees
 
