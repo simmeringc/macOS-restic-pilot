@@ -109,6 +109,13 @@ import Testing
     @Test func housekeeping() throws {
         let mirror = try parse("2026-10-07 15:00 OK   config mirror 504 files")
         #expect(mirror.kind == .configs && mirror.count == 504)
+        let databases = try parse("2026-10-07 15:00 OK   database export  6 databases  54857600 bytes  3s")
+        #expect(databases.kind == .databases && databases.count == 6 && databases.duration == 3)
+        #expect(databases.repositoryBytes == 54_857_600 && databases.summary.hasPrefix("Exported 6 databases ("))
+        let one = try parse("2026-10-07 15:00 OK   database export  1 databases  10 bytes  0s")
+        #expect(one.summary.hasPrefix("Exported 1 database ("))
+        let databasesFail = try parse(#"2026-10-07 15:00 FAIL database export  "PostgreSQL is not answering""#)
+        #expect(databasesFail.kind == .databases && databasesFail.summary == "Failed: PostgreSQL is not answering")
         let cleanup = try parse("2026-10-07 15:02 OK   forget+prune  removed 3 snapshots  41s")
         #expect(cleanup.kind == .cleanup && cleanup.count == 3 && cleanup.duration == 41)
         let size = try parse("2026-10-07 15:03 OK   repository size 1000000000000 bytes")

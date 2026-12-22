@@ -577,23 +577,44 @@ else
   print -r -- "invalid-$1" >> "$HOME/phases"
 fi
 MOCK
-for step in configs restore-test; do
+for step in configs databases restore-test; do
   print -r -- '#!/bin/zsh' > "$BIN_DIR/restic-data-$step"
   print -r -- '"$HOME/.local/bin/capture-phase" '"${step/configs/mirror}" >> "$BIN_DIR/restic-data-$step"
 done
-chmod +x "$BIN_DIR"/{capture-phase,restic-data-configs,restic-data-restore-test}
+print -r -- '[[ $MODE != database-fail ]] || { print -u2 "details"; print -u2 "cannot read \"$HOME/x\""; exit 1; }
+mkdir -p "$HOME/databases/postgresql"
+print "2 databases  4096 bytes"' >> "$BIN_DIR/restic-data-databases"
+chmod +x "$BIN_DIR"/{capture-phase,restic-data-configs,restic-data-databases,restic-data-restore-test}
 mkdir "$HOME/mirror"
-print -r -- 'MIRROR_DIR="$HOME/mirror"' >> "$BM_CONFIG"
+print -r -- 'MIRROR_DIR="$HOME/mirror"
+DATABASE_DIR="$HOME/databases"' >> "$BM_CONFIG"
 : > "$HOME/stale-lock"
 MODE=stale-lock "$BIN_DIR/restic-data-backup"
-[[ $(paste -sd ' ' "$HOME/phases") == "mirror backup backup forget prune stats check restore-test" ]] ||
+[[ $(paste -sd ' ' "$HOME/phases") == "mirror databases backup backup forget prune stats check restore-test" ]] ||
   fail "wrong phases: $(<"$HOME/phases")"
 [[ ! -e "$LOG/current-phase" ]] || fail "phase survived successful exit"
-ok "all seven phases and a retry publish a timestamped marker, cleared on success"
+ok "all eight phases and a retry publish a timestamped marker, cleared on success"
 
 MODE=live-lock "$BIN_DIR/restic-data-backup" && fail "expected backup failure" || rc=$?
 [[ $rc == 11 && ! -e "$LOG/current-phase" ]] || fail "phase survived failed exit"
 ok "a failed backup removes its phase"
+
+# The export runs once a day. A failure retries every run, is reported once, and never stops a backup.
+grep -q 'OK   database export  2 databases  4096 bytes  [0-9]*s$' "$LOG/status.log" || fail "export not recorded"
+exports() { grep -c '^databases$' "$HOME/phases" || true; }
+[[ $(exports) == 1 && $(<$LOG/last-database-export) == "$today" ]] || fail "the export ran again the same day"
+print "$yesterday" > "$LOG/last-database-export"
+: > "$CALLS"
+for run in 1 2; do MODE=database-fail "$BIN_DIR/restic-data-backup" || fail "a failed export stopped the backup"; done
+[[ $(exports) == 3 && $(<$LOG/last-database-export) == "$yesterday" ]] || fail "a failed export was not retried"
+[[ $(grep -c "FAIL database export  \"cannot read '~/x'\"" "$LOG/status.log") == 1 &&
+   $(grep -c '^Database export failed|' "$CALLS") == 1 ]] || fail "a failed export was not reported once: $(<$CALLS)"
+"$BIN_DIR/restic-data-backup"
+[[ $(<$LOG/last-database-export) == "$today" && ! -e "$LOG/database-export-alert" ]] || fail "the export did not recover"
+mv "$HOME/databases/postgresql" "$HOME/databases/moved"
+"$BIN_DIR/restic-data-backup"
+[[ $(exports) == 5 && -d "$HOME/databases/postgresql" ]] || fail "missing exports were not replaced the same day"
+ok "databases are exported once a day, and a failure retries, alerts once and lets the backup finish"
 
 mkdir "$HOME/Library/Logs/restic-data/.running"
 marker='{"phase":"check","startedAt":1234567890}'

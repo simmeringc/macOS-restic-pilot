@@ -154,6 +154,7 @@ Backups continue via `launchd` even when the app is closed:
 | Cadence | What runs |
 | --- | --- |
 | Login and every `BACKUP_INTERVAL_MINUTES` (default `60`) | Optional zero-churn config mirror (`Brewfile` gated to daily or Homebrew changes), then incremental `restic backup`. |
+| First backup each day | Optional PostgreSQL export (`DATABASE_DIR`), before the files are backed up. A failure alerts once a day, keeps the previous export and never stops the backup. |
 | First clean backup each day | Snapshot expiration (`restic forget`: 7d hourly, 90d daily by default) and daily size cache (`stats-cache.json`). Failed cleanup backs off to next day. |
 | Every `PRUNE_INTERVAL_DAYS` (default `7`) | Repository compaction (`restic prune`, configurable `1`–`90` days) to reclaim unreferenced blocks. |
 | First clean backup each month | Integrity check (`restic check --read-data-subset=CHECK_SUBSET`) and random-sample byte-for-byte restore test. |
@@ -170,6 +171,20 @@ Backups and monitoring share plain configuration files and scope-isolated logs (
 - **Scoped logs and state:** `~/Library/Logs/restic-data/<scope>/` (`status.log`, `restic-YYYY-MM.log`, `current-phase`, `current-run.jsonl`, `stats-cache.json`, `last-*`) and `secondary-<scope>/` for local archives
 - **Private app state:** `~/Library/Application Support/Backup Monitor/` (`index/<scope>.sqlite`, `restore-queue.json`, `drills/<scope>.json`, `install-manifest`, `replaced/`)
 
+### Databases
+
+PostgreSQL from Homebrew keeps its live files in `/opt/homebrew/var`, outside the home folder, and a copy of them taken while the server runs may not open. Set `DATABASE_DIR` in `config` to a folder of its own inside the backup, such as `$HOME/database-backups`, and `restic-data-databases` exports every database there once a day: one `<database>.dump` each, plus `roles.sql` (logins, with password hashes). Only you can read the folder. It holds the latest set; older sets are in the snapshots. Changes made since the last export are not in the backup.
+
+To bring databases back, restore the folder, start a PostgreSQL server at least as new as the old one, then:
+
+```sh
+cd <DATABASE_DIR>/postgresql
+psql -d postgres -f roles.sql                                  # "already exists" for your own login is fine
+pg_restore --create --exit-on-error -d postgres <database>.dump   # once per database
+```
+
+To look at an old copy beside the live one, run `createdb <new-name>` and `pg_restore -d <new-name> <database>.dump`.
+
 ### What is skipped
 
 When backing up your home folder, default rules in [`backup/examples/excludes`](backup/examples/excludes) skip caches (`CACHEDIR.TAG` via `--exclude-caches`, `node_modules`, `.venv` outside installed apps/extensions), logs, Trash, sockets, temporary files, rebuildable app/system indexes, online-only iCloud files (`--exclude-cloud-files`), and `~/Library/Containers` (macOS sandbox churn). **Check Coverage** for any app whose only data lives in a skipped folder. Scheduled backups fail closed (`exit 2`) if `excludes` is missing or unreadable so excluded data is never uploaded silently.
@@ -182,6 +197,7 @@ When backing up your home folder, default rules in [`backup/examples/excludes`](
 restic-data-status                              # last backup, recent runs, latest snapshots
 restic-data snapshots                           # list all snapshots
 restic-data-config show                         # print active settings (never prints secrets)
+restic-data-databases                           # export the databases now (needs DATABASE_DIR)
 restic-data check --read-data-subset=1%         # verify a subset on demand
 restic-data-secondary status                    # check optional local archive mount & status
 launchctl kickstart "gui/$(id -u)/com.simmeringc.restic-data-backup"   # trigger a backup now
@@ -200,13 +216,13 @@ Everything required to recover lives in your repository and your offline copy of
 - **Terminal path:**
   1. Install restic (`brew install restic`) and raise your B2 daily download cap if needed.
   2. Export `RESTIC_REPOSITORY`, `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, and `RESTIC_PASSWORD` (`read -s`), then verify with `restic snapshots`.
-  3. Restore `~/.config/backup-monitor` and your folders (`restic restore latest:/Users/<name>/Documents --target ~/Documents`; re-running resumes cleanly). With config mirror enabled, reinstall apps via `brew bundle --file <mirror>/Brewfile && brew pin restic` and restore leading dots on `<mirror>/home/*`.
+  3. Restore `~/.config/backup-monitor` and your folders (`restic restore latest:/Users/<name>/Documents --target ~/Documents`; re-running resumes cleanly). With config mirror enabled, reinstall apps via `brew bundle --file <mirror>/Brewfile && brew pin restic` and restore leading dots on `<mirror>/home/*`. With the database export enabled, [rebuild the databases](#databases).
   4. Create a non-deleting B2 backup key (`listBuckets,listFiles,readFiles,writeFiles`), save it in Keychain, `unset` the master key variables, run `make install` and `make app`, and grant restic Full Disk Access.
 
 ## Development
 
 ```sh
-make test                 # swift test + install, script, mirror, and secondary archive tests
+make test                 # swift test + install, script, mirror, database, and secondary archive tests
 scripts/build-app.sh      # build, sign ("Backup Monitor Local Signing" if present), install, launch
 make dmg                  # release app and drag-to-Applications DMG in dist/ (see docs/releasing.md)
 ```

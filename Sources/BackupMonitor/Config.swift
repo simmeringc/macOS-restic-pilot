@@ -33,6 +33,8 @@ struct BackupConfig: Equatable, Sendable {
     var backupIntervalMinutes = 60
     var mirrorDirectory: String?
     var mirrorKeep: [String] = []
+    /// Where the daily PostgreSQL export goes; nil when it is off.
+    var databaseDirectory: String?
     /// Whether the settings file was there to read.
     var found = false
 
@@ -60,6 +62,7 @@ struct BackupConfig: Equatable, Sendable {
         backupIntervalMinutes = value("BACKUP_INTERVAL_MINUTES").flatMap(Int.init).flatMap { (5...1440).contains($0) ? $0 : nil }
             ?? backupIntervalMinutes
         mirrorDirectory = value("MIRROR_DIR")
+        databaseDirectory = value("DATABASE_DIR")
         mirrorKeep = (value("MIRROR_KEEP") ?? "").split(separator: " ").map(String.init)
     }
 

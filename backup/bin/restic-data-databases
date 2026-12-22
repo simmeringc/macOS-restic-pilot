@@ -1,0 +1,97 @@
+#!/bin/zsh
+# Export this Mac's PostgreSQL databases into DATABASE_DIR so the restic backup carries them.
+# Run by restic-data-backup before the first backup of each day when DATABASE_DIR is set, or by
+# hand at any time. PostgreSQL keeps its live files outside the home folder, and copying them
+# while the server runs gives a copy that may not open, so the backup holds exports instead.
+#
+#   DATABASE_DIR/postgresql/<database>.dump   one per database (pg_dump custom format)
+#   DATABASE_DIR/postgresql/roles.sql         logins and their permissions, with password hashes
+#
+# Only the latest set is kept here; restic snapshots hold the older ones. Each dump is read back
+# in full before the new set replaces the old one. If a database cannot be exported, its previous
+# dump stays, the others are still updated, and the script exits 1. The last line printed is the
+# result: "<n> databases  <bytes> bytes", or the reason it failed.
+
+umask 077
+[[ -n "$HOME" && "$HOME" != / && -d "$HOME" ]] || { print -u2 "HOME is not set"; exit 1; }
+source "${0:A:h}/restic-data-config" || exit 1
+die() { print -u2 -r -- "$1"; exit 1; }
+[[ -n "$DATABASE_DIR" ]] || die "DATABASE_DIR is not set"
+
+# An export outside the backed-up folders would look fine and protect nothing.
+home=${HOME:A} dest=${DATABASE_DIR:A} covered=0
+[[ "$DATABASE_DIR" == /* && "$dest" == "$home"/* ]] || die "DATABASE_DIR must be a folder inside the home folder"
+while IFS= read -r entry || [[ -n "$entry" ]]; do
+  [[ -z "$entry" || "$entry" == \#* ]] && continue
+  [[ "$entry" == . || "$dest/" == "$home/${entry%/}/"* ]] && covered=1
+done < "$PATHS_FILE"
+(( covered )) || die "DATABASE_DIR is not inside a folder listed in backup-paths"
+
+for tool in psql pg_dump pg_dumpall pg_restore; do
+  [[ -x "$POSTGRES_BIN/$tool" ]] || die "$tool is not in $POSTGRES_BIN; set POSTGRES_BIN"
+done
+export PGCONNECT_TIMEOUT=10
+# -w: never wait for a password; a scheduled run has nobody to type one.
+databases() {
+  "$POSTGRES_BIN/psql" -XAtqw -d postgres -v ON_ERROR_STOP=1 \
+    -c 'SELECT datname FROM pg_database WHERE datallowconn AND NOT datistemplate ORDER BY datname'
+}
+
+zmodload zsh/system && mkdir -p "$LOGDIR" "$dest" && : >> "$LOGDIR/.database-lock" || die "cannot prepare $dest"
+zsystem flock -t 0 -f lock_fd "$LOGDIR/.database-lock" || die "another database export is running"
+
+live="$dest/postgresql" new="$dest/.postgresql-new" old="$dest/.postgresql-old"
+for dir in "$live" "$new" "$old"; do
+  [[ ! -L "$dir" && ( ! -e "$dir" || -d "$dir" ) ]] || die "$dir is not a plain folder"
+  # The whole folder is replaced below, so never adopt one that holds anything else.
+  for item in "$dir"/*(DN); do
+    [[ -f "$item" && ! -L "$item" && ( "${item:t}" == *.dump || "${item:t}" == (roles.sql|.DS_Store) ) ]] \
+      || die "$dir holds something other than exports: ${item:t}"
+  done
+done
+# Finish or discard what an interrupted run left behind.
+if [[ -d "$old" && ! -e "$live" ]]; then mv "$old" "$live" || exit 1; fi
+rm -rf -- "${new:?}" "${old:?}" || exit 1
+
+names=$(databases) || die "PostgreSQL is not answering"
+mkdir -m 700 "$new" || exit 1
+trap 'rm -rf -- "${new:?}"' EXIT
+# zsh skips the EXIT trap when killed by a signal (launchd sends TERM at logout); exit instead.
+trap 'exit 143' TERM; trap 'exit 130' INT; trap 'exit 129' HUP
+
+failed=() count=0
+# The previous export of something that failed is better than none.
+keep_previous() { failed+=("$1"); [[ ! -f "$live/$2" ]] || cp -p "$live/$2" "$new/$2"; }
+
+for name in ${(f)names}; do
+  file="$(print -rn -- "$name" | /usr/bin/jq -sRr @uri).dump"
+  [[ ! -e "$new/$file" ]] || die "two databases have names that differ only in case: $name"
+  # PGDATABASE takes the name literally; -d would read one containing "=" as connection settings.
+  # Uncompressed, so restic (which compresses) can reuse the parts that did not change.
+  if PGDATABASE="$name" "$POSTGRES_BIN/pg_dump" -w --format=custom --compress=none \
+       --lock-wait-timeout=60s --file="$new/$file" &&
+     "$POSTGRES_BIN/pg_restore" --file=/dev/null "$new/$file"; then
+    (( ++count ))
+    continue
+  fi
+  rm -f -- "${new:?}/${file:?}"
+  # A database dropped since it was listed (a test run's scratch copy) is not a failure.
+  if now=$(databases) && (( ! ${${(f)now}[(Ie)$name]} )); then
+    print -r -- "skipped $name: it was removed during the export"
+  else
+    keep_previous "$name" "$file"
+  fi
+done
+if ! "$POSTGRES_BIN/pg_dumpall" -w --globals-only --file="$new/roles.sql" || [[ ! -s "$new/roles.sql" ]]; then
+  rm -f -- "${new:?}/roles.sql"
+  keep_previous "the roles" roles.sql
+fi
+
+if [[ -d "$live" ]]; then mv "$live" "$old" || exit 1; fi
+mv "$new" "$live" || { [[ ! -d "$old" ]] || mv "$old" "$live"; exit 1; }
+rm -rf -- "${old:?}"
+
+(( ${#failed} == 0 )) || die "could not export ${(j:, :)failed}"
+bytes=0
+for item in "$live"/*(.N); do (( bytes += $(stat -f %z "$item") )); done
+print -r -- "$count databases  $bytes bytes"

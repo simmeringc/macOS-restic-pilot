@@ -23,7 +23,7 @@ Restic Pilot separates background backup execution from interactive monitoring a
 ### Configuration (`~/.config/backup-monitor/`)
 
 - `config` (mode `0600`): plain `KEY="value"` assignments read by both `backup/bin/restic-data-config` and `Config.swift`. Secrets never live here.
-  - Core keys: `RESTIC_REPOSITORY`, `RESTIC_HOST`, `RESTIC_BIN`, `KEYCHAIN_REPO_PASSWORD`, `KEYCHAIN_B2_KEY_ID`, `KEYCHAIN_B2_KEY`, `RESTIC_PASSWORD_FILE`, `B2_KEY_NAME`, `PASSWORD_MANAGER`, `BACKUP_INTERVAL_MINUTES`, `KEEP_HOURLY`, `KEEP_DAILY`, `PRUNE_INTERVAL_DAYS` (default `7`, integer `1..90`; `1` = daily prune), `CHECK_SUBSET`, `RESTORE_TEST_DIR`, `RESTORE_TEST_FILES`, `WATCHDOG_HOURS`, `MIRROR_DIR`, `MIRROR_KEEP`, `BREWFILE`.
+  - Core keys: `RESTIC_REPOSITORY`, `RESTIC_HOST`, `RESTIC_BIN`, `KEYCHAIN_REPO_PASSWORD`, `KEYCHAIN_B2_KEY_ID`, `KEYCHAIN_B2_KEY`, `RESTIC_PASSWORD_FILE`, `B2_KEY_NAME`, `PASSWORD_MANAGER`, `BACKUP_INTERVAL_MINUTES`, `KEEP_HOURLY`, `KEEP_DAILY`, `PRUNE_INTERVAL_DAYS` (default `7`, integer `1..90`; `1` = daily prune), `CHECK_SUBSET`, `RESTORE_TEST_DIR`, `RESTORE_TEST_FILES`, `WATCHDOG_HOURS`, `MIRROR_DIR`, `MIRROR_KEEP`, `BREWFILE`, `DATABASE_DIR` (empty = off), `POSTGRES_BIN` (default `/opt/homebrew/bin`).
   - Provider detection (`BackupConfig.isBackblaze`): parse scheme and endpoint host strictly (`b2:` or `s3:` with host equal to `backblazeb2.com` or matching `*.backblazeb2.com`); never use an unanchored substring check across the full string.
 - `backup-paths`: one relative folder per line (`.` = whole home folder).
 - `excludes`: restic exclude patterns. Missing or unreadable `excludes` must fail closed (an intentionally empty 0-byte file is valid).
@@ -38,7 +38,7 @@ Restic Pilot separates background backup execution from interactive monitoring a
   - Outcomes: `START`, `OK`, `WARN`, `FAIL`, `SKIP`, `ALERT`, `INFO` (informational recovery events such as stale-lock cleanup).
 - `restic-YYYY-MM.log`: full command output, retained ~6 months (including attempt-1 diagnostics before exit-11 stale-lock retries and full unreadable-file lists inspected by Activity's **Open in log**).
 - `current-run.jsonl` / `current-errors.jsonl`: live progress and error output for the active backup run.
-- `current-phase`: single-line JSON `{"phase":"<mirror|backup|forget|prune|stats|check|restore-test>","startedAt":<epoch>}` written atomically at phase transitions and cleared in the `EXIT` trap so the app shows the exact active phase instead of generic "Finishing backup…".
+- `current-phase`: single-line JSON `{"phase":"<mirror|databases|backup|forget|prune|stats|check|restore-test>","startedAt":<epoch>}` written atomically at phase transitions and cleared in the `EXIT` trap so the app shows the exact active phase instead of generic "Finishing backup…".
 - `stats-cache.json`: scoped JSON snapshot of daily repository raw-data statistics written atomically by `restic-data-backup` and optionally refreshed on demand by `BackupModel.refreshStats()`:
   ```json
   {
@@ -57,6 +57,7 @@ Restic Pilot separates background backup execution from interactive monitoring a
 - `last-forget`: `YYYY-MM-DD` marker for daily retention (`restic forget`).
 - `last-prune`: `YYYY-MM-DD` marker for physical compaction (`restic prune`), running when elapsed UTC calendar days since `last-prune` >= `PRUNE_INTERVAL_DAYS` (or when `last-prune` is absent).
 - `last-cleanup-attempt`: `YYYY-MM-DD` marker bounding failed cleanup alerts/retries to once per day while clearing on success.
+- `last-database-export`: `YYYY-MM-DD` of the last complete database export. `database-export-alert`: the last day a failure was reported; failures retry every run but alert once a day. `.database-lock` keeps a manual and a scheduled export apart.
 - `last-check`, `check-attempt`, `last-restore-test`, `restore-test-attempt`: monthly check and restore-test markers.
 
 ### App Support state (`~/Library/Application Support/Backup Monitor/`)
@@ -71,6 +72,14 @@ Restic Pilot separates background backup execution from interactive monitoring a
 - Owned mirror marker file `.restic-pilot-mirror` inside `MIRROR_DIR` (created on first mirror into an empty or newly created directory; existing legacy mirrors containing only known `home/` + optional `Brewfile`/`.DS_Store` are adopted only after canonical-path validation; unrecognized non-empty directories are refused before any `rsync --delete`).
 - Staging must never hard-link originals from `$HOME` (`--link-dest="$HOME"` is prohibited because link-count changes bump `ctime` on every mirrored dotfile and copy, causing restic to re-hash thousands of unchanged files every hour), and copy-into-place avoids macOS `openrsync` metadata churn on unchanged files.
 - `Brewfile` export runs with `HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_ENV_HINTS=1` only when missing, >= 24h old, or Homebrew Cellar/Caskroom mtime changed, replacing `$DEST/Brewfile` only when content differs (`cmp -s`).
+
+### Database export contract (`DATABASE_DIR`)
+
+- `restic-data-databases` owns `DATABASE_DIR/postgresql/` and replaces the whole folder, so it refuses one that holds anything but `*.dump`, `roles.sql` and `.DS_Store`, and any `DATABASE_DIR` outside the home folder or `backup-paths`.
+- Exports, never the server's own files: a copy of a running server's files may not open, and Homebrew keeps them outside the home folder. Moving the data folder into the backup would not fix the first problem.
+- A new set is built beside the old one, every dump is read back in full, and only then are they swapped; an interrupted swap is finished by the next run. A database that fails keeps its previous dump.
+- Dumps are uncompressed so restic, which compresses, can reuse unchanged parts. This costs local disk space equal to the data.
+- Once a day, so up to a day of database changes can be lost with the Mac. Software that cannot accept that needs its own protection.
 
 ## Security and isolation invariants
 
@@ -88,3 +97,4 @@ Record durable architectural decisions below as seams land:
 - **2026-12-15 · Seam `M3` (`932310d`):** Added atomic scoped `current-phase` markers across all 7 backup/maintenance phases, distinct menu bar shapes (failing red cross, unknown hollow ring) + tooltips + bounded error panels, cached `Restic.parseDate` & incremental `status.log` parsing, four-tier Security evidence with live FileVault checks, honest Storage `CHECK_SUBSET`/lifecycle/outlier forecasts, and Activity incident remediation + async log jumps + redacted details.
 - **2026-12-15 · Seam `M4` (`cc1b8bf`):** Added cancellable `Shell.run`, batched multi-snapshot `restic find` with path grouping & deleted-file priority (`RTR`), direct Snapshot-to-Restore actions (**Browse**, **Restore this version**, **Restore before deletion**), `/` root listing fix, four-state verified Coverage with nested roots, explicit unreadable directories & on-demand cached exclusion counting, and on-demand **"What drove storage growth?"** upload attribution.
 - **2026-12-15 · Seam `M5` (`7e1cec1`):** Added private disposable SQLite metadata index (`index/<scope>.sqlite`, system `SQLite3`) + Finder **Show Backup History in Restic Pilot** (`NSServices`, `backup-monitor://history?path=...`), durable checkpointed `RestoreQueue` (`restore-queue.json`) + repeatable SHA-256 **Disaster Recovery Drills** (`drills/<scope>.json`), and optional independently managed secondary encrypted local archive (`secondary-config`, `backup/bin/restic-data-secondary`, `ScheduleView`).
+- **2026-12-22 · Database export:** Added `restic-data-databases`, a daily PostgreSQL export ahead of the first backup of the day, with its own phase, Activity records and Schedule section ([contract](#database-export-contract-database_dir)).

@@ -30,6 +30,7 @@ source "$BM_CONFIG" || { return 1 2>/dev/null || exit 1; }
 : ${BACKUP_INTERVAL_MINUTES:=60}
 : ${WATCHDOG_HOURS:=3}
 : ${BREWFILE:=yes}
+: ${POSTGRES_BIN:=/opt/homebrew/bin}
 
 # Fixed locations, shared with the app.
 BIN_DIR="${${(%):-%x}:A:h}"
@@ -75,6 +76,7 @@ if [[ "$ZSH_EVAL_CONTEXT" == toplevel ]]; then
   show "Restore test" "$RESTORE_TEST_FILES files under $RESTORE_TEST_DIR"
   show "Watchdog" "alerts after $WATCHDOG_HOURS hours without a backup"
   show "Config mirror" "${MIRROR_DIR:-off}"
+  show "Database export" "${DATABASE_DIR:-off}"
   show "Folders" "$PATHS_FILE"
   show "Skip rules" "$EXCLUDES"
   show "Logs" "$LOGDIR"

@@ -63,3 +63,11 @@ MIRROR_DIR=""
 MIRROR_KEEP=""
 # Also write a Brewfile of everything installed with Homebrew into MIRROR_DIR.
 BREWFILE="yes"
+
+# Database export (optional): before the first backup of each day, export every PostgreSQL
+# database on this Mac into this folder. PostgreSQL keeps its live files outside the home folder,
+# so a backup misses them otherwise. Use a folder inside the backup that nothing else writes to,
+# such as $HOME/database-backups. Leave empty to turn it off.
+DATABASE_DIR=""
+# Where psql and pg_dump are. They must be at least as new as the server.
+POSTGRES_BIN="/opt/homebrew/bin"

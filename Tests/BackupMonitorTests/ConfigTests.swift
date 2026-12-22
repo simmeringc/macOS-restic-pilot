@@ -161,9 +161,10 @@ import Testing
         defer { try? FileManager.default.removeItem(at: folder) }
         let file = folder.appending(path: "config")
         #expect(!BackupConfig.load(from: file, home: URL(filePath: home)).found)
-        try Data("RESTIC_HOST=\"from-file\"\nMIRROR_DIR=\"$HOME/m\"\n".utf8).write(to: file)
+        try Data("RESTIC_HOST=\"from-file\"\nMIRROR_DIR=\"$HOME/m\"\nDATABASE_DIR=\"$HOME/d\"\n".utf8).write(to: file)
         let config = BackupConfig.load(from: file, home: URL(filePath: home + "/", directoryHint: .isDirectory))
         #expect(config.found && config.host == "from-file" && config.mirrorDirectory == "/Users/alex/m")
+        #expect(config.databaseDirectory == "/Users/alex/d" && BackupConfig(home: home).databaseDirectory == nil)
     }
 
     @Test func describesDurations() {

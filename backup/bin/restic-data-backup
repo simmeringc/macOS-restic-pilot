@@ -2,14 +2,16 @@
 # Hourly restic backup of the folders in backup-paths (minus the excludes file), run by launchd
 # (com.simmeringc.restic-data-backup). Also runs at login, so a backup interrupted by a reboot
 # resumes on its own. When MIRROR_DIR is set, each run first mirrors config files there
-# (restic-data-configs). Daily retention, weekly compaction by default. Once a month: check
-# CHECK_SUBSET of the data, then a restore test (restic-data-restore-test: restores a few random
-# files and compares them).
+# (restic-data-configs). When DATABASE_DIR is set, the first run of the day exports the PostgreSQL
+# databases there (restic-data-databases). Daily retention, weekly compaction by default. Once a
+# month: check CHECK_SUBSET of the data, then a restore test (restic-data-restore-test: restores a
+# few random files and compares them).
 #
 # status.log gets one line per event, read by Restic Pilot's Activity:
 #   START backup home                           a run began (no matching result = interrupted);
 #                                       "START backup <n> folders" when backup-paths lists folders
 #   OK    config mirror <n> files
+#   OK    database export  <n> databases  <bytes> bytes  <s>s     once a day
 #   OK    snapshot <id>  <n> new, <n> changed  +<bytes> bytes  <s>s
 #   OK    snapshot <id>  ...  "<n> files vanished while being read"   deleted mid-backup (a download
 #                                       finishing, an app saving); everything that still exists was saved
@@ -135,6 +137,29 @@ if [[ -n "$MIRROR_DIR" ]]; then
   else
     line "FAIL config mirror  \"see ${FULL:t}\""
     notify "Config copy failed" "Config files were not mirrored into ${MIRROR_DIR/#$HOME/~}. Details in ${FULL:t}."
+  fi
+fi
+
+# Databases next, once a day, for the same reason. A failed export is tried again by every run but
+# reported once a day; the previous export stays in place and the backup goes on.
+if [[ -n "$DATABASE_DIR" ]] &&
+   [[ "$(cat "$LOGDIR/last-database-export" 2>/dev/null)" != "$(date +%Y-%m-%d)" || ! -d "$DATABASE_DIR/postgresql" ]]; then
+  set_phase databases
+  header "database export"
+  t0=$(date +%s)
+  dresult=$("$BIN_DIR/restic-data-databases" 2>&1)
+  drc=$?
+  print -r -- "$dresult" >> "$FULL"
+  dlast=${${dresult##*$'\n'}//\"/\'}
+  dlast=${dlast//$HOME/\~}
+  if (( drc == 0 )); then
+    date +%Y-%m-%d > "$LOGDIR/last-database-export"
+    rm -f "${LOGDIR:?}/database-export-alert"
+    line "OK   database export  $dlast  $(( $(date +%s) - t0 ))s"
+  elif [[ "$(cat "$LOGDIR/database-export-alert" 2>/dev/null)" != "$(date +%Y-%m-%d)" ]]; then
+    date +%Y-%m-%d > "$LOGDIR/database-export-alert"
+    line "FAIL database export  \"${dlast:-see ${FULL:t}}\""
+    notify "Database export failed" "${dlast:-Unknown error}. The previous export was kept. Details in ${FULL:t}."
   fi
 fi
 

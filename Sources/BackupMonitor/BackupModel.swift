@@ -3,12 +3,13 @@ import Observation
 
 struct CurrentPhase: Decodable, Equatable, Sendable {
     enum Phase: String, CaseIterable, Decodable, Sendable {
-        case mirror, backup, forget, prune, stats, check
+        case mirror, databases, backup, forget, prune, stats, check
         case restoreTest = "restore-test"
 
         var label: String {
             switch self {
             case .mirror: "Mirroring configs"
+            case .databases: "Exporting databases"
             case .backup: "Checking files"
             case .forget: "Snapshot saved · Cleaning up"
             case .prune: "Snapshot saved · Compressing repository"
@@ -466,7 +467,7 @@ final class BackupModel {
         var unresolved: [RunRecord] = []
         // Only heartbeat events may occupy the .other slot. Unlock and notification
         // events must never clear an outstanding external check-in failure.
-        for run in runs where [.backup, .configs, .cleanup, .check, .restoreTest].contains(run.kind)
+        for run in runs where [.backup, .configs, .databases, .cleanup, .check, .restoreTest].contains(run.kind)
             || (run.kind == .other && (run.detail == "heartbeat" || run.detail.hasPrefix("heartbeat "))) {
             guard [.fail, .warn, .ok].contains(run.shownOutcome), seen.insert(run.kind).inserted else { continue }
             if run.shownOutcome != .ok { unresolved.append(run) }
@@ -545,7 +546,7 @@ final class BackupModel {
     /// If that hour has passed (the Mac was asleep), launchd runs the job as soon as it can.
     var nextRun: Date? {
         guard !schedulePending, backupJob.loaded, !isBackingUp else { return nil }
-        let jobKinds: Set<RunRecord.Kind> = [.backup, .configs, .cleanup, .check, .size, .restoreTest]
+        let jobKinds: Set<RunRecord.Kind> = [.backup, .configs, .databases, .cleanup, .check, .size, .restoreTest]
         guard let finished = lastFinish ?? runs.first(where: { jobKinds.contains($0.kind) })?.date else { return nil }
         return max(finished.addingTimeInterval(TimeInterval(config.backupIntervalMinutes * 60)), dependencies.now())
     }

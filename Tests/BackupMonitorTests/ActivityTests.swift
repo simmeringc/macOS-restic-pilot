@@ -66,7 +66,7 @@ import Testing
             (#"WARN snapshot 01234567 "1 file unreadable: permission denied""#, .retry),
             ("FAIL check 5%", .security), ("WARN check 5%", .security),
             ("FAIL restore test", .security), ("WARN restore test", .security),
-            ("FAIL config mirror", .schedule), ("FAIL forget+prune", .schedule),
+            ("FAIL config mirror", .schedule), ("FAIL database export", .schedule), ("FAIL forget+prune", .schedule),
             ("FAIL forget", .schedule), ("FAIL prune", .schedule),
             ("WARN heartbeat delivery failed", .settings)
         ]
@@ -160,7 +160,7 @@ import Testing
     @Test func matchesSpecificScriptLabels() throws {
         let dir = try temporaryDirectory()
         defer { try? FileManager.default.removeItem(at: dir) }
-        let labels = ["config mirror", "forget", "prune", "forget+prune", "check", "restore test", "unlock"]
+        let labels = ["config mirror", "database export", "forget", "prune", "forget+prune", "check", "restore test", "unlock"]
         let log = labels.map { "===== 2026-09-12 10:15:12 \($0)\noutput" }.joined(separator: "\n")
         try log.write(to: dir.appending(path: "restic-2026-09.log"), atomically: true, encoding: .utf8)
         for label in labels {

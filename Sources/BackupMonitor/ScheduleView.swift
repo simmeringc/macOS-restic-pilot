@@ -84,6 +84,23 @@ struct ScheduleView: View {
                     LabeledContent("Brewfile entries", value: mirror.map { "\($0.brewEntries)" } ?? "—")
                 }
             }
+            if let folder = Paths.config.databaseDirectory {
+                let latest = model.runs.first { $0.kind == .databases }
+                let saved = model.runs.first { $0.kind == .databases && $0.outcome == .ok }
+                Section("Database export") {
+                    LabeledContent("Location") {
+                        Button("Show in Finder") {
+                            NSWorkspace.shared.activateFileViewerSelecting([URL(filePath: folder, directoryHint: .isDirectory)])
+                        }
+                        .buttonStyle(.link)
+                    }
+                    LabeledContent("Databases", value: saved?.count.map { $0.formatted() } ?? "—")
+                    LabeledContent("Updated", value: Format.relative(saved?.date))
+                    if let latest, latest.outcome == .fail {
+                        LabeledContent("Last attempt", value: latest.summary)
+                    }
+                }
+            }
             SecondaryArchiveSection()
             Section("Logs") {
                 Button("Open log folder") { NSWorkspace.shared.open(Paths.logDir) }.buttonStyle(.link)

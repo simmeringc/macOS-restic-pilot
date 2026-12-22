@@ -165,7 +165,8 @@ load_config() {
   out=$(BACKUP_MONITOR_CONFIG_DIR=$(at "$CONFIG_DIR") /bin/zsh -c '
     source "$1" >/dev/null || exit 1
     for k in RESTIC_REPOSITORY RESTIC_HOST RESTIC_BIN RESTIC_PASSWORD_FILE KEYCHAIN_REPO_PASSWORD KEYCHAIN_B2_KEY_ID KEYCHAIN_B2_KEY \
-             RESTORE_TEST_DIR RESTORE_TEST_FILES MIRROR_DIR KEEP_HOURLY KEEP_DAILY PRUNE_INTERVAL_DAYS CHECK_SUBSET WATCHDOG_HOURS BACKUP_INTERVAL_MINUTES; do
+             RESTORE_TEST_DIR RESTORE_TEST_FILES MIRROR_DIR KEEP_HOURLY KEEP_DAILY PRUNE_INTERVAL_DAYS CHECK_SUBSET WATCHDOG_HOURS BACKUP_INTERVAL_MINUTES \
+             DATABASE_DIR POSTGRES_BIN; do
       print -r -- "$k=${(P)k-}"
     done' _ "$SRC/bin/restic-data-config") || return 1
   local line
@@ -226,6 +227,7 @@ check_config() {
   done
   [[ -x $CFG_RESTIC_BIN ]] || warn "restic is not at $CFG_RESTIC_BIN (brew install restic, or set RESTIC_BIN)"
   [[ -d $CFG_RESTORE_TEST_DIR ]] || warn "RESTORE_TEST_DIR $(tilde "$CFG_RESTORE_TEST_DIR") does not exist"
+  [[ -z $CFG_DATABASE_DIR || -x $CFG_POSTGRES_BIN/pg_dump ]] || warn "DATABASE_DIR is set but pg_dump is not in $CFG_POSTGRES_BIN (set POSTGRES_BIN)"
   if [[ -z $destdir ]]; then
     local missing=()
     [[ -n $CFG_RESTIC_PASSWORD_FILE ]] || /usr/bin/security find-generic-password -s "$CFG_KEYCHAIN_REPO_PASSWORD" >/dev/null 2>&1 || missing+=($CFG_KEYCHAIN_REPO_PASSWORD)

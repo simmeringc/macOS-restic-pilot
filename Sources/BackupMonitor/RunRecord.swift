@@ -3,6 +3,7 @@ import Foundation
 /// One event from status.log. The backup scripts write one line per event, e.g.
 ///   2026-10-07 15:00 START backup 13 folders
 ///   2026-10-07 15:00 OK   config mirror 504 files
+///   2026-10-07 15:00 OK   database export  6 databases  54857600 bytes  3s
 ///   2026-10-07 15:02 OK   snapshot c3b67e1c  0 new, 18 changed  +72522 bytes  112s
 ///   2026-10-07 15:02 WARN snapshot 9f1e2a3b  3 new, 4 changed  +1024 bytes  80s  "2 files unreadable: <reason>"
 ///   2026-10-07 20:33 OK   snapshot 9f42da6a  24 new, 603 changed  +513826237 bytes  253s  "1 file vanished while being read"
@@ -21,7 +22,7 @@ struct RunRecord: Identifiable, Hashable, Sendable {
     enum Outcome: String {
         case ok = "OK", fail = "FAIL", skip = "SKIP", warn = "WARN", start = "START", alert = "ALERT", info = "INFO"
     }
-    enum Kind: String { case backup = "Backup", configs = "Config mirror", cleanup = "Cleanup", check = "Integrity check",
+    enum Kind: String { case backup = "Backup", configs = "Config mirror", databases = "Database export", cleanup = "Cleanup", check = "Integrity check",
                         watchdog = "Watchdog", alert = "Alert", size = "Repository size", restore = "Restore", restoreTest = "Restore test",
                         preview = "Quick Look", compare = "Compare", other = "Other" }
 
@@ -87,6 +88,7 @@ struct RunRecord: Identifiable, Hashable, Sendable {
         if detail.hasPrefix("compare from ") { return .compare }
         if detail.hasPrefix("check") { return .check }
         if detail.hasPrefix("config mirror") { return .configs }
+        if detail.hasPrefix("database export") { return .databases }
         if detail.hasPrefix("snapshot") || detail.hasPrefix("exit") { return .backup }
         switch detail.prefix(while: { !$0.isWhitespace }) {
         case "forget", "prune", "forget+prune": return .cleanup
@@ -98,7 +100,7 @@ struct RunRecord: Identifiable, Hashable, Sendable {
     private static let patterns: [String: NSRegularExpression] = [
         "snapshot": #"snapshot ([0-9a-f]{8})"#, "new": #"(\d+) new"#, "changed": #"(\d+) changed"#,
         "bytes": #"\+(\d+) bytes"#, "mb": #"\+(\d+) MB"#, "duration": #"\s(\d+)s(?:\s|$)"#,
-        "mirrored": #"config mirror (\d+) files"#, "removed": #"removed (\d+) snapshots"#,
+        "mirrored": #"config mirror (\d+) files"#, "exported": #"(\d+) databases"#, "removed": #"removed (\d+) snapshots"#,
         "unlocked": #"^unlock\s+removed (\d+) stale lock(?:s|\(s\))?$"#,
         "unreadable": #"(\d+) files? unreadable"#, "size": #"repository size (\d+) bytes"#,
         "items": #"restore (?:local )?(\d+) items?"#, "matched": #"(\d+) files? matched"#, "restored": #"\s(\d+) bytes"#,
@@ -128,6 +130,9 @@ struct RunRecord: Identifiable, Hashable, Sendable {
                 checkSubset = String(words[1])
             }
         case .configs: count = capture("mirrored").flatMap(Int.init)
+        case .databases:
+            count = capture("exported").flatMap(Int.init)
+            repositoryBytes = capture("restored").flatMap(Int64.init)
         case .cleanup: count = capture("removed").flatMap(Int.init)
         case .other where outcome == .info: count = capture("unlocked").flatMap(Int.init)
         case .backup where outcome == .warn: count = capture("unreadable").flatMap(Int.init)
@@ -197,6 +202,8 @@ struct RunRecord: Identifiable, Hashable, Sendable {
             return "Skipped: the previous run was still going"
         case (.configs, .ok):
             return count.map { "Mirrored \($0.formatted()) config files" } ?? "Config files mirrored"
+        case (.databases, .ok):
+            return "Exported \(count.map { "\($0) " } ?? "")database\(count == 1 ? "" : "s")" + (repositoryBytes.map { " (\(Format.bytes($0)))" } ?? "")
         case (.cleanup, .ok):
             if detail.hasPrefix("prune") { return "Compacted repository" }
             return count.map { $0 == 0 ? "No snapshots to remove" : "Removed \($0) old snapshot\($0 == 1 ? "" : "s")" } ?? "Old snapshots removed"
@@ -209,7 +216,7 @@ struct RunRecord: Identifiable, Hashable, Sendable {
         case (.watchdog, _):
             return "No successful backup for " + (detail.split(separator: " ").dropFirst(4).first.map { "\($0)".replacingOccurrences(of: "h", with: " hours") } ?? "a while")
                 + (detail.range(of: "(last: ").map { " · last " + detail[$0.upperBound...].dropLast() } ?? "")
-        case (.configs, .fail), (.cleanup, .fail), (.check, .fail):
+        case (.configs, .fail), (.databases, .fail), (.cleanup, .fail), (.check, .fail):
             return "Failed" + (quoted.map { ": \($0)" } ?? "")
         case (.alert, _):
             return detail

@@ -39,13 +39,13 @@ enum ActivityRemediation {
 
     static func plan(for run: RunRecord, isUnresolved: Bool) -> Self {
         guard [.warn, .fail].contains(run.shownOutcome) else { return .none }
-        if !isUnresolved && (run.isCheckIn || [.backup, .configs, .cleanup, .check, .restoreTest].contains(run.kind)) {
+        if !isUnresolved && (run.isCheckIn || [.backup, .configs, .databases, .cleanup, .check, .restoreTest].contains(run.kind)) {
             return .superseded
         }
         switch run.kind {
         case .backup: return Audit.blockedByPrivacy(run) ? .privacy : .retry
         case .check, .restoreTest: return .security
-        case .watchdog, .configs, .cleanup: return .schedule
+        case .watchdog, .configs, .databases, .cleanup: return .schedule
         case .other where run.isCheckIn: return .settings
         case .restore: return .restore
         default: return .none
@@ -92,6 +92,7 @@ enum ActivityLogInspector {
         switch run.kind {
         case .backup where run.outcome != .skip: return "backup"
         case .configs: return "config mirror"
+        case .databases: return "database export"
         case .cleanup: return run.detail.split(separator: " ").first.map(String.init)
         case .check: return "check"
         case .restoreTest: return "restore test"
@@ -128,7 +129,7 @@ enum ActivityLogInspector {
     private static func lookback(for label: String) -> TimeInterval {
         switch label {
         case "check": 4 * 3600
-        case "forget", "prune", "forget+prune", "restore test", "config mirror": 2 * 3600
+        case "forget", "prune", "forget+prune", "restore test", "config mirror", "database export": 2 * 3600
         default: 90
         }
     }

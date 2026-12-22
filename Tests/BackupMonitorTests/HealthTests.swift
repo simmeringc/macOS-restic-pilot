@@ -6,7 +6,7 @@ import Testing
 /// warning (orange, "Last backup had warnings"), and lists show it as one with the details kept.
 @Suite struct HealthRules {
     @Test func phaseLabelsAndElapsedTime() {
-        let labels = ["Mirroring configs", "Checking files", "Snapshot saved · Cleaning up",
+        let labels = ["Mirroring configs", "Exporting databases", "Checking files", "Snapshot saved · Cleaning up",
                       "Snapshot saved · Compressing repository", "Measuring storage",
                       "Checking repository integrity", "Running restore test"]
         #expect(CurrentPhase.Phase.allCases.map(\.label) == labels)

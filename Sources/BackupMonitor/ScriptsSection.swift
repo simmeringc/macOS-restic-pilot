@@ -38,7 +38,7 @@ struct BackupScript: Identifiable, Sendable {
         "Runs restic against the repository in the settings. Reads the backup password and storage key from Keychain, so nothing secret is in a file. Every script and this app go through it.")
     static let loader = script("restic-data-config", "Every script",
         "Loads the settings for every other script. Run it in a terminal to print the settings in effect; it never prints a secret.")
-    static let settings = setting("config", "The settings: repository, host name, restic, Keychain item names, retention, the monthly checks, the watchdog limit and the config mirror. Read by every script and by this app.")
+    static let settings = setting("config", "The settings: repository, host name, restic, Keychain item names, retention, the monthly checks, the watchdog limit, the config mirror and the database export. Read by every script and by this app.")
     static let notify = script("restic-data-notify", "When something fails",
         "Records an alert in status.log and shows it as a Restic Pilot notification, or a plain macOS notification if the app is missing.",
         activity: { $0.kind == .alert })
@@ -47,13 +47,16 @@ struct BackupScript: Identifiable, Sendable {
     static var backupJob: [BackupScript] { [
         plist(Paths.backupJob, Paths.config.schedule.capitalizedFirst, "Tells launchd to run restic-data-backup \(Paths.config.schedule) and at login."),
         script("restic-data-backup", Paths.config.schedule.capitalizedFirst,
-               "Mirrors config files (when the config mirror is on) and backs up the folders in backup-paths (or the whole home folder), skipping what the excludes file lists. On the first run of the day it also removes old snapshots and records the repository size; on the first run of the month it runs the data check and the restore test. Writes every result to status.log.",
+               "Mirrors config files (when the config mirror is on), exports databases once a day (when that is on) and backs up the folders in backup-paths (or the whole home folder), skipping what the excludes file lists. On the first run of the day it also removes old snapshots and records the repository size; on the first run of the month it runs the data check and the restore test. Writes every result to status.log.",
                activity: { $0.kind == .backup && $0.outcome != .start }),
         setting("backup-paths", "The folders the backup includes, one per line; \".\" is the whole home folder. Coverage reads it too."),
         setting("excludes", "What the backup skips, in restic's pattern format, each block headed by the reason Coverage shows. Folders marked with CACHEDIR.TAG by their build tool are skipped as well."),
         script("restic-data-configs", Paths.config.schedule.capitalizedFirst,
                "Before each backup, when the config mirror is on: copies the config files mirror-rules lists into the mirror folder so the backup carries them, and writes a Brewfile.",
                activity: { $0.kind == .configs }),
+        script("restic-data-databases", "Daily",
+               "Before the first backup of the day, when DATABASE_DIR is set: exports every PostgreSQL database on this Mac into that folder, reads each export back, and keeps the previous one if anything fails.",
+               activity: { $0.kind == .databases }),
         setting("mirror-rules", "What the config mirror copies: one rsync rule per line, \"+\" to copy and \"-\" to leave out."),
         script("restic-data-restore-test", "Monthly",
                "On the first run of the month, after the data check: restores a few random unchanged files from the restore test folder and compares them byte for byte with the originals.",
