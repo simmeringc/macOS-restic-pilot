@@ -10,17 +10,13 @@
 <h1 align="center">macOS Backup &amp; Recovery with restic and Backblaze&nbsp;B2</h1>
 
 <p align="center">
-  Hourly, encrypted backups of your Mac that you fully control, with a native app to watch over them and restore from them.
-</p>
-
-<p align="center">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="License: MIT"></a>
   <a href="Package.swift"><img src="https://img.shields.io/badge/Swift-6-F05138.svg" alt="Swift 6"></a>
   <a href="Package.swift"><img src="https://img.shields.io/badge/macOS-15%2B-000000.svg" alt="macOS 15+"></a>
   <a href="https://restic.net/"><img src="https://img.shields.io/badge/restic-0.19%2B-2F6EB5.svg" alt="restic 0.19+"></a>
 </p>
 
-macOS Restic Pilot is a native Mac app for [restic](https://restic.net/) backups. Independent `launchd` jobs back up your home folder or selected folders to [Backblaze B2](https://www.backblaze.com/cloud-storage), a local drive, SFTP, or a restic server, and the app shows their health from the menu bar. Deleted files and earlier versions restore into a new folder, so your current work is never overwritten.
+macOS Restic Pilot is a native Mac app for encrypted [restic](https://restic.net/) backups that you fully control. Independent `launchd` jobs back up your home folder or selected folders to [Backblaze B2](https://www.backblaze.com/cloud-storage), a local drive, SFTP, or a restic server, and the app shows their health from the menu bar. Deleted files and earlier versions restore into a new folder, so your current work is never overwritten.
 
 <a href="docs/images/overview-light.png">
   <picture>
