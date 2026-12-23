@@ -99,10 +99,21 @@ enum MainWindowPresence {
 
     static func isMain(_ window: NSWindow) -> Bool { window.identifier?.rawValue == id }
 
-    /// Call before opening the window: macOS shows the menus only if the app is a regular one by
-    /// the time it becomes active.
-    static func willOpen() {
-        if NSApp.activationPolicy() != .regular { NSApp.setActivationPolicy(.regular) }
+    /// Every way of opening the main window goes through here.
+    static func open(_ openWindow: () -> Void) {
+        let wasMenuBarOnly = NSApp.activationPolicy() != .regular
+        if wasMenuBarOnly { NSApp.setActivationPolicy(.regular) }
+        openWindow()
+        guard wasMenuBarOnly, let dock = NSRunningApplication
+            .runningApplications(withBundleIdentifier: "com.apple.dock").first else {
+            NSApp.activate()
+            return
+        }
+        // An app that is already active when it becomes a regular one keeps the previous app's
+        // menus on screen, and activating it again changes nothing. Passing focus to the Dock and
+        // back makes macOS switch the menus. Checked on macOS 27.
+        dock.activate()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { NSApp.activate(ignoringOtherApps: true) }
     }
 
     static func didClose() {

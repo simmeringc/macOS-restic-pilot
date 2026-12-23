@@ -15,9 +15,7 @@ struct MenuPanel: View {
     }
 
     private func openMainWindow() {
-        MainWindowPresence.willOpen()
-        openWindow(id: MainWindowPresence.id)
-        NSApp.activate()
+        MainWindowPresence.open { openWindow(id: MainWindowPresence.id) }
         onDismiss()
     }
 

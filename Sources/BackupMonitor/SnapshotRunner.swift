@@ -133,8 +133,7 @@ enum SnapshotRunner {
             }
         }
         var lines = ["before: \(presence())"]
-        MainWindowPresence.willOpen()
-        EnvironmentValues().openWindow(id: MainWindowPresence.id)
+        MainWindowPresence.open { EnvironmentValues().openWindow(id: MainWindowPresence.id) }
         try? await Task.sleep(for: .seconds(2))
         lines.append("open: \(presence()), window found: \(MainWindowPresence.window != nil)")
         for menu in NSApp.mainMenu?.items ?? [] {

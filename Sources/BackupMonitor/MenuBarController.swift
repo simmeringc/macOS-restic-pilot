@@ -253,9 +253,7 @@ final class MenuBarController: NSObject, NSWindowDelegate {
 
     @objc private func handleOpenMainWindow(_ notification: Notification) {
         close()
-        MainWindowPresence.willOpen()
-        EnvironmentValues().openWindow(id: MainWindowPresence.id)
-        NSApp.activate()
+        MainWindowPresence.open { EnvironmentValues().openWindow(id: MainWindowPresence.id) }
     }
 
     @objc private func statusItemClicked(_ sender: Any?) {
