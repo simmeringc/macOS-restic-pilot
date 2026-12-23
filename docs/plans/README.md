@@ -4,7 +4,7 @@ The outcome is in the [reliability and recovery goal](../goals/restic-pilot-reli
 
 ## Now
 
-**Version 1.1 released · December 23, 2026.** This is the final planned version. The planned upgrades to speed, safety, recovery and design are done, along with full menus and shortcuts. It is installed on the owner's Mac. No work is active.
+**Version 1.0 released · December 23, 2026.** This is the final planned version. The planned upgrades to speed, safety, recovery and design are done, along with full menus and shortcuts. It is installed on the owner's Mac. No work is active.
 
 ## Next
 
