@@ -1,6 +1,6 @@
 # Interface and UX contract
 
-Restic Pilot uses restrained, native macOS 15+ SwiftUI and AppKit chrome. Every indicator and claim must be grounded in actual evidence — never overstate protection, freshness, or verification.
+macOS Restic Pilot uses restrained, native macOS 15+ SwiftUI and AppKit chrome. Every indicator and claim must be grounded in actual evidence — never overstate protection, freshness, or verification.
 
 ## Menu bar and Overview
 

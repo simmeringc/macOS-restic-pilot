@@ -1,4 +1,4 @@
-# Working on Restic Pilot
+# Working on macOS Restic Pilot
 
 **Native macOS backup and recovery built on `restic` and Backblaze B2 (or any restic repository).** Follow [the reliability and recovery goal](docs/goals/restic-pilot-reliability-and-recovery-goal.md) and check [docs/plans/README.md](docs/plans/README.md) for what's next. Documentation and command examples never authorize live repository writes, Keychain secret extraction, deployment, or release.
 

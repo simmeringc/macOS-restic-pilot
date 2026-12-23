@@ -1,6 +1,12 @@
-# Restic Pilot product brief
+# macOS Restic Pilot product brief
 
-Restic Pilot is a native macOS 15+ backup and recovery application built on `restic` and Backblaze B2 (or any restic-compatible repository). It gives a Mac owner private, encrypted, versioned backup and recovery without relying on Dropbox or Google Drive.
+macOS Restic Pilot is a native macOS 15+ backup and recovery application built on `restic` and Backblaze B2 (or any restic-compatible repository). It gives a Mac owner private, encrypted, versioned backup and recovery without relying on Dropbox or Google Drive.
+
+## Name and logo
+
+- **This project is macOS Restic Pilot**, with the silver icon. Use the full name in titles, the first mention on a page, the GitHub description and releases. "Restic Pilot" is fine after that.
+- **The installed app is still called Restic Pilot.** Its menus, file name and saved settings use that name, so instructions about the app use it too.
+- **The blue cloud logo belongs to the planned Restic Pilot for Mac and Windows.** Its files stay in `docs/images/` as `restic-pilot-wordmark-light.svg` and `restic-pilot-wordmark-dark.svg`.
 
 ## Core user promise
 

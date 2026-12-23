@@ -1,8 +1,8 @@
 <p align="center">
-  <a href="docs/images/restic-pilot-wordmark-light.svg">
+  <a href="docs/images/macos-restic-pilot-wordmark-light.svg">
     <picture>
-      <source media="(prefers-color-scheme: dark)" srcset="docs/images/restic-pilot-wordmark-dark.svg">
-      <img src="docs/images/restic-pilot-wordmark-light.svg" alt="Restic Pilot" height="120">
+      <source media="(prefers-color-scheme: dark)" srcset="docs/images/macos-restic-pilot-wordmark-dark.svg">
+      <img src="docs/images/macos-restic-pilot-wordmark-light.svg" alt="macOS Restic Pilot" height="120">
     </picture>
   </a>
 </p>
@@ -20,7 +20,7 @@
   <a href="https://restic.net/"><img src="https://img.shields.io/badge/restic-0.19%2B-2F6EB5.svg" alt="restic 0.19+"></a>
 </p>
 
-Restic Pilot is a native Mac app for [restic](https://restic.net/) backups. Independent `launchd` jobs back up your home folder or selected folders to [Backblaze B2](https://www.backblaze.com/cloud-storage), a local drive, SFTP, or a restic server, and the app shows their health from the menu bar. Deleted files and earlier versions restore into a new folder, so your current work is never overwritten.
+macOS Restic Pilot is a native Mac app for [restic](https://restic.net/) backups. Independent `launchd` jobs back up your home folder or selected folders to [Backblaze B2](https://www.backblaze.com/cloud-storage), a local drive, SFTP, or a restic server, and the app shows their health from the menu bar. Deleted files and earlier versions restore into a new folder, so your current work is never overwritten.
 
 <a href="docs/images/overview-light.png">
   <picture>
@@ -235,4 +235,4 @@ All automated tests run in isolated temporary directories with synthetic fixture
 
 ## Trademarks
 
-Backblaze and B2 are trademarks of Backblaze, Inc. restic is an independent open source project. Apple, Mac, macOS, iCloud, and Keychain are trademarks of Apple Inc. Restic Pilot is an independent project and is not affiliated with, sponsored by, or endorsed by Backblaze, restic, or Apple.
+Backblaze and B2 are trademarks of Backblaze, Inc. restic is an independent open source project. Apple, Mac, macOS, iCloud, and Keychain are trademarks of Apple Inc. macOS Restic Pilot is an independent project and is not affiliated with, sponsored by, or endorsed by Backblaze, restic, or Apple.

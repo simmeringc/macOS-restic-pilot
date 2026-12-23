@@ -1,4 +1,4 @@
-# Restic Pilot plans and progress
+# macOS Restic Pilot plans and progress
 
 The outcome is in the [reliability and recovery goal](../goals/restic-pilot-reliability-and-recovery-goal.md).
 

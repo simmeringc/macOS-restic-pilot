@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 650 120" width="650" height="120" role="img" aria-label="macOS Restic Pilot">
+  <title>macOS Restic Pilot</title>
+  <defs><linearGradient id="silver" x1="0" y1="0" x2="0" y2="1"><stop stop-color="#ececef"/><stop offset="1" stop-color="#c0c3ca"/></linearGradient></defs>
+  <g transform="translate(-6.5 -5.5) scale(.2466)">
+    <rect x="52" y="49" width="408" height="410" rx="94" fill="url(#silver)" stroke="#9a9ea8" stroke-opacity=".45" stroke-width="3"/>
+    <g fill="#0b0b0b"><circle cx="182" cy="291" r="56"/><circle cx="249" cy="239" r="74"/><circle cx="320" cy="282" r="65"/><path d="M182 239h138v108H182Z"/></g>
+    <path fill="#dcdde1" d="m251 216 45 47h-30v46h-30v-46h-30Z"/>
+  </g>
+  <text x="129" y="79" fill="#5b6675" font-family="Arial, Helvetica, sans-serif" font-weight="400" font-size="59" letter-spacing="-1" textLength="184" lengthAdjust="spacingAndGlyphs">macOS</text>
+  <text x="327" y="79" fill="#13243b" font-family="Arial, Helvetica, sans-serif" font-weight="700" font-size="59" letter-spacing="-1" textLength="319" lengthAdjust="spacingAndGlyphs">Restic Pilot</text>
+</svg>

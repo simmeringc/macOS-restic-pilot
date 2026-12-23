@@ -1,4 +1,4 @@
-# Restic Pilot reliability, performance, and recovery upgrade
+# macOS Restic Pilot reliability, performance, and recovery upgrade
 
 ## Outcome
 

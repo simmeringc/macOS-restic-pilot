@@ -2,7 +2,7 @@
 
 ## System overview
 
-Restic Pilot separates background backup execution from interactive monitoring and recovery:
+macOS Restic Pilot separates background backup execution from interactive monitoring and recovery:
 
 1. **Scheduled backup & local archive layer (`backup/bin/restic-data*`, `backup/launchd/*.plist`, `backup/install.sh`):**
    - Installed into `~/.local/bin/` and `~/Library/LaunchAgents/` atomically without overwriting user settings. `backup/install.sh status` verifies file hashes, executable modes (`700`/`644`), `config` safety (owner-owned, no group/other write; written `0600`), restic binary presence, and loaded LaunchAgents.
