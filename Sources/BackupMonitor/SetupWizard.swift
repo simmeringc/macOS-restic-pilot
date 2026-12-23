@@ -623,8 +623,8 @@ struct FolderFields: View {
                     HStack {
                         Label("~/\(folder)", systemImage: "folder.fill").symbolRenderingMode(.multicolor)
                         Spacer()
-                        Button { answers.folders.removeAll { $0 == folder } } label: { Image(systemName: "minus.circle") }
-                            .buttonStyle(.borderless).help("Remove \(folder)")
+                        Button { answers.folders.removeAll { $0 == folder } } label: { Label("Remove \(folder)", systemImage: "minus.circle") }
+                            .labelStyle(.iconOnly).buttonStyle(.borderless).help("Remove \(folder)")
                     }
                 }
                 Button("Add Folder…") { addFolders() }

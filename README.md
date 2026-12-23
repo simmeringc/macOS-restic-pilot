@@ -153,12 +153,16 @@ Backups continue via `launchd` even when the app is closed:
 
 | Cadence | What runs |
 | --- | --- |
-| Login and every `BACKUP_INTERVAL_MINUTES` (default `60`) | Optional zero-churn config mirror (`Brewfile` gated to daily or Homebrew changes), then incremental `restic backup`. |
+| At login, then `BACKUP_INTERVAL_MINUTES` (default `60`) after the last run ends | Optional zero-churn config mirror (`Brewfile` gated to daily or Homebrew changes), then incremental `restic backup`. |
 | First backup each day | Optional PostgreSQL export (`DATABASE_DIR`), before the files are backed up. A failure alerts once a day, keeps the previous export and never stops the backup. |
 | First clean backup each day | Snapshot expiration (`restic forget`: 7d hourly, 90d daily by default) and daily size cache (`stats-cache.json`). Failed cleanup backs off to next day. |
 | Every `PRUNE_INTERVAL_DAYS` (default `7`) | Repository compaction (`restic prune`, configurable `1`–`90` days) to reclaim unreferenced blocks. |
 | First clean backup each month | Integrity check (`restic check --read-data-subset=CHECK_SUBSET`) and random-sample byte-for-byte restore test. |
 | Every hour | Independent watchdog alerting after `WATCHDOG_HOURS` without a clean backup (or if settings break or the clock jumps). |
+
+So backups start a little more than an interval apart: with the default of 60 minutes, a run that takes 15 minutes makes it 75.
+
+While its window is open, Restic Pilot also has a Dock icon and full menus: `⌘1` to `⌘8` open each page, `⇧⌘B` backs up now and `⌘Y` shows backup history. Close the window and it goes back to the menu bar only.
 
 Clicking a notification opens the relevant section in Restic Pilot. Optional **Secondary local archive** backups (`restic-data-secondary`) run strictly on demand and never alter primary jobs or retention.
 

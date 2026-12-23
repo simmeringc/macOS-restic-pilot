@@ -104,6 +104,7 @@ extension Restic {
     static func measure(_ snapshot: Snapshot, path: String, scope: String,
                         progress: @escaping @Sendable (Int, Int64) -> Void) async throws -> (files: Int, bytes: Int64) {
         struct Entry: Decodable { let type: String?; let size: Int64? }
+        // Shell.stream awaits each line before the next, so only one line touches this at a time.
         final class Tally: @unchecked Sendable { var files = 0; var bytes: Int64 = 0 }
         let tally = Tally()
         let result = await Shell.stream(snapshot.source?.binary ?? Paths.resticWrapper.path(percentEncoded: false),

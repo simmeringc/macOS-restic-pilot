@@ -18,6 +18,10 @@ enum SnapshotRunner {
             await captureSetup(model: model, into: directory)
             exit(0)
         }
+        if CommandLine.arguments.contains("--menus") {
+            await captureMenus(into: directory)
+            exit(0)
+        }
         if CommandLine.arguments.contains("--scale-test") {
             let seconds = model.loadSyntheticHistory()
             try? "parsed \(model.runs.count) records in \(String(format: "%.2f", seconds)) s\n"
@@ -115,6 +119,40 @@ enum SnapshotRunner {
         }
         // A developer run: exit outright rather than wait on the normal quit path.
         exit(0)
+    }
+
+    /// The live menu bar as text, plus how the app presents itself before, during and after the
+    /// main window is open. Reads titles and shortcuts only: SwiftUI updates the enabled state of
+    /// an item on its own schedule, so that is tested through `MenuState`.
+    private static func captureMenus(into directory: URL) async {
+        func presence() -> String {
+            switch NSApp.activationPolicy() {
+            case .regular: "regular app"
+            case .accessory: "menu bar only"
+            default: "hidden"
+            }
+        }
+        var lines = ["before: \(presence())"]
+        MainWindowPresence.willOpen()
+        EnvironmentValues().openWindow(id: MainWindowPresence.id)
+        try? await Task.sleep(for: .seconds(2))
+        lines.append("open: \(presence()), window found: \(MainWindowPresence.window != nil)")
+        for menu in NSApp.mainMenu?.items ?? [] {
+            lines.append(menu.title)
+            for item in menu.submenu?.items ?? [] where !item.isSeparatorItem && !item.isHidden {
+                let flags = item.keyEquivalentModifierMask
+                let keys = item.keyEquivalent.isEmpty ? "" : "  "
+                    + (flags.contains(.control) ? "⌃" : "") + (flags.contains(.option) ? "⌥" : "")
+                    + (flags.contains(.shift) ? "⇧" : "") + (flags.contains(.command) ? "⌘" : "")
+                    + item.keyEquivalent.uppercased()
+                lines.append("  \(item.title)\(keys)")
+            }
+        }
+        MainWindowPresence.window?.close()
+        try? await Task.sleep(for: .seconds(1))
+        lines.append("closed: \(presence())")
+        try? (lines.joined(separator: "\n") + "\n")
+            .write(to: directory.appending(path: "menus.txt"), atomically: true, encoding: .utf8)
     }
 
     /// Every setup step with sample answers, and the last step running, failed and finished.

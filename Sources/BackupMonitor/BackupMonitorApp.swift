@@ -3,11 +3,13 @@ import SwiftUI
 @main
 struct BackupMonitorApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
+    @StateObject private var menu: MenuState
     private let model: BackupModel
 
     init() {
         let model = BackupModel()
         self.model = model
+        _menu = StateObject(wrappedValue: MenuState(model: model))
         if let directory = SnapshotRunner.outputDirectory {
             Task { @MainActor in await SnapshotRunner.run(model: model, into: directory) }
         } else {
@@ -16,21 +18,12 @@ struct BackupMonitorApp: App {
     }
 
     var body: some Scene {
-        Window("Restic Pilot", id: "main") {
+        Window("Restic Pilot", id: MainWindowPresence.id) {
             MainWindow().environment(model)
                 .frame(minWidth: 760, minHeight: 480)
         }
         .defaultSize(width: 980, height: 660)
         .defaultLaunchBehavior(.suppressed)
-        .commands {
-            CommandGroup(replacing: .appSettings) {
-                Button("Settings…") {
-                    model.requestedSection = .settings
-                    NotificationCenter.default.post(name: .openMainWindow, object: nil)
-                }
-                .keyboardShortcut(",", modifiers: .command)
-                .disabled(model.setupActive)
-            }
-        }
+        .commands { AppCommands(state: menu.values, model: model, delegate: appDelegate) }
     }
 }

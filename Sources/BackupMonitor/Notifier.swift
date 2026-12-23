@@ -83,6 +83,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         didFinishLaunching = true
+        NotificationCenter.default.addObserver(self, selector: #selector(windowWillClose(_:)),
+                                               name: NSWindow.willCloseNotification, object: nil)
         guard SnapshotRunner.outputDirectory == nil else { return }
         NSApp.servicesProvider = FinderService.shared
         installMenuBar()
@@ -110,6 +112,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
         menuBar?.close()
         RestoreJob.current?.stopForQuit()
     }
+
+    @objc private func windowWillClose(_ notification: Notification) {
+        guard let window = notification.object as? NSWindow, MainWindowPresence.isMain(window) else { return }
+        MainWindowPresence.didClose()
+    }
+
+    /// The Dock icon shows only while the main window is open. Its menu offers what is useful
+    /// from another app.
+    func applicationDockMenu(_ sender: NSApplication) -> NSMenu? {
+        guard let model, !model.setupActive else { return nil }
+        let menu = NSMenu()
+        menu.autoenablesItems = false
+        let backUp = menu.addItem(withTitle: "Back Up Now", action: #selector(backUpFromDock), keyEquivalent: "")
+        backUp.isEnabled = model.canStartBackup
+        menu.addItem(withTitle: "Restore Files…", action: #selector(restoreFromDock), keyEquivalent: "")
+        for item in menu.items { item.target = self }
+        return menu
+    }
+
+    @objc private func backUpFromDock() {
+        Task { await model?.backUpNow() }
+    }
+
+    @objc private func restoreFromDock() { openSection(.restore) }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
         false

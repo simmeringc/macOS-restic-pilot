@@ -551,8 +551,10 @@ final class BackupModel {
         return max(finished.addingTimeInterval(TimeInterval(config.backupIntervalMinutes * 60)), dependencies.now())
     }
 
+    var canStartBackup: Bool { !setupActive && !isBackingUp && !startingBackup && !recoveryRunning }
+
     func backUpNow() async {
-        guard !setupActive, !isBackingUp, !startingBackup, !recoveryRunning else { return }
+        guard canStartBackup else { return }
         startingBackup = true
         defer { startingBackup = false }
         startError = nil
