@@ -74,14 +74,14 @@ import Testing
         let now = Date(timeIntervalSince1970: 1_800_000_000)
         for state in states {
             let idle = MenuBarController.tooltip(health: state, phase: nil, lastSuccess: nil, now: now)
-            #expect(idle == "Restic Pilot — " + state.title)
+            #expect(idle == "macOS Restic Pilot — " + state.title)
             let recent = MenuBarController.tooltip(health: state, phase: nil, lastSuccess: now.addingTimeInterval(-20), now: now)
             #expect(recent == idle + " · Last backup just now")
             for phase in CurrentPhase.Phase.allCases {
                 let marker = CurrentPhase(phase: phase, startedAt: now)
                 let tip = MenuBarController.tooltip(health: state, phase: marker, lastSuccess: nil, now: now)
                 #expect(tip.contains(phase.label))
-                if state == .running { #expect(tip == "Restic Pilot — Backing up: " + phase.label) }
+                if state == .running { #expect(tip == "macOS Restic Pilot — Backing up: " + phase.label) }
                 else { #expect(tip.hasPrefix(idle)) }
             }
         }
@@ -92,9 +92,9 @@ import Testing
         let phase = CurrentPhase(phase: .check, startedAt: now)
         let previous = now.addingTimeInterval(-3600)
         #expect(MenuBarController.tooltip(health: .running, phase: phase, lastSuccess: previous, now: now)
-            == "Restic Pilot — Backing up: Checking repository integrity")
+            == "macOS Restic Pilot — Backing up: Checking repository integrity")
         #expect(MenuBarController.tooltip(health: .warning, phase: phase, lastSuccess: previous, now: now)
-            == "Restic Pilot — Backup needs attention · Checking repository integrity")
+            == "macOS Restic Pilot — Backup needs attention · Checking repository integrity")
     }
 
     @Test func shortPanelUsesTheSameLimitAsTheWindow() {

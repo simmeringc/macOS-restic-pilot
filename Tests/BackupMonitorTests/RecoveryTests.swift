@@ -235,7 +235,7 @@ import Testing
         """#, quit: true)
         #expect(stopped.job.phase == .stopped)
         #expect(stopped.record.outcome == .warn)
-        #expect(stopped.record.detail.contains("stopped because Restic Pilot quit"))
+        #expect(stopped.record.detail.contains("stopped because macOS Restic Pilot quit"))
     }
 
     @Test @MainActor func cleanExitNeedsSummary() async throws {

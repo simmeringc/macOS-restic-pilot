@@ -4,13 +4,13 @@ macOS Restic Pilot is a native macOS 15+ backup and recovery application built o
 
 ## Name and logo
 
-- **This project is macOS Restic Pilot**, with the silver icon. Use the full name in titles, the first mention on a page, the GitHub description and releases. "Restic Pilot" is fine after that.
-- **The installed app is still called Restic Pilot.** Its menus, file name and saved settings use that name, so instructions about the app use it too.
-- **The blue cloud logo belongs to the planned Restic Pilot for Mac and Windows.** Its files stay in `docs/images/` as `restic-pilot-wordmark-light.svg` and `restic-pilot-wordmark-dark.svg`.
+This project and its app are **macOS Restic Pilot**, with the silver icon. Always use the full name: Restic Pilot, with the blue cloud, is a separate app for Mac and Windows, and both can be installed at once.
+
+Settings, logs, scheduled jobs and the app's identity keep their original `backup-monitor` and `restic-data` names, so renaming the app never disturbs a working backup. Another app must not reuse them.
 
 ## Core user promise
 
-At any moment, Restic Pilot must let the owner answer three questions honestly and fast:
+At any moment, macOS Restic Pilot must let the owner answer three questions honestly and fast:
 
 1. **Is this particular file protected?** — Clear distinction between verified snapshot presence, configured inclusion, pending local changes, and exclusions or unreadable paths.
 2. **How recent is the copy I can recover?** — Accurate capture timestamps, honest running phases (backup vs. cleanup vs. storage check vs. integrity check), and zero false green status when a refresh or check failed.

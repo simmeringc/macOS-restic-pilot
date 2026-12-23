@@ -213,9 +213,9 @@ final class MenuBarController: NSObject, NSWindowDelegate {
 
     nonisolated static func tooltip(health: BackupModel.Health, phase: CurrentPhase?,
                                     lastSuccess: Date?, now: Date) -> String {
-        var text = "Restic Pilot — " + health.title
+        var text = "macOS Restic Pilot — " + health.title
         if let phase {
-            if health == .running { return "Restic Pilot — Backing up: " + phase.phase.label }
+            if health == .running { return "macOS Restic Pilot — Backing up: " + phase.phase.label }
             text += " · " + phase.phase.label
         } else if let lastSuccess {
             text += " · Last backup " + Format.relative(lastSuccess, now: now).lowercased()

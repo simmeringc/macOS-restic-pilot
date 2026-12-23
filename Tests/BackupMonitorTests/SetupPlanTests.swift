@@ -265,7 +265,7 @@ import Testing
 
     @Test func addsMissingKeysAtTheEnd() throws {
         let updated = try ConfigWriter.update(text, with: [("RESTIC_PASSWORD_FILE", "/Users/alex/.config/backup-monitor/password")], home: home)
-        #expect(updated.hasSuffix("# Set by Restic Pilot.\nRESTIC_PASSWORD_FILE=\"$HOME/.config/backup-monitor/password\"\n"))
+        #expect(updated.hasSuffix("# Set by macOS Restic Pilot.\nRESTIC_PASSWORD_FILE=\"$HOME/.config/backup-monitor/password\"\n"))
         let values = BackupConfig.parse(updated, home: home)
         #expect(values["RESTIC_PASSWORD_FILE"] == "/Users/alex/.config/backup-monitor/password")
     }

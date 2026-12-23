@@ -1,4 +1,4 @@
-# Restic Pilot. Everything here works on a clone; nothing needs Xcode's project files.
+# macOS Restic Pilot. Everything here works on a clone; nothing needs Xcode's project files.
 .PHONY: build test app dmg install update status uninstall
 
 build:            ## Compile the app
@@ -12,7 +12,7 @@ test:             ## Unit tests, the installer test and the script tests
 	backup/tests/database-test.sh
 	backup/tests/secondary-test.sh
 
-app:              ## Build and install ~/Applications/Restic Pilot.app, then open it
+app:              ## Build and install ~/Applications/macOS Restic Pilot.app, then open it
 	scripts/build-app.sh
 
 dmg:              ## Build a release app and a drag-to-Applications disk image in dist/

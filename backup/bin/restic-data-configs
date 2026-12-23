@@ -106,7 +106,7 @@ staged=("$STAGE"/*(DN))
 # Drop the leading dot from each top-level name. A name that would land on another item, or on
 # a name kept for something else, stops the run before the mirror changes: skipping it would
 # make the mirror delete the copy it already has.
-# Names are compared without case, as APFS does. Restic Pilot reads the same list.
+# Names are compared without case, as APFS does. macOS Restic Pilot reads the same list.
 reserved=(library ${(L)=MIRROR_KEEP})
 for item in "$STAGE"/.*(N); do
   name=${item:t}; plain=${name#.}

@@ -31,7 +31,7 @@ for app in NSRunningApplication.runningApplications(withBundleIdentifier: "com.s
     try children.run()
     children.waitUntilExit()
     guard children.terminationStatus == 1 else {
-        fputs("Restic Pilot has work in progress. Wait for it to finish, then retry.\n", stderr)
+        fputs("macOS Restic Pilot has work in progress. Wait for it to finish, then retry.\n", stderr)
         exit(1)
     }
     guard app.terminate() else { exit(1) }
@@ -40,7 +40,7 @@ for app in NSRunningApplication.runningApplications(withBundleIdentifier: "com.s
         RunLoop.current.run(until: Date.now.addingTimeInterval(0.1))
     }
     guard app.isTerminated else {
-        fputs("Restic Pilot is still running. The app was not replaced.\n", stderr)
+        fputs("macOS Restic Pilot is still running. The app was not replaced.\n", stderr)
         exit(1)
     }
     try Data().write(to: staged.deletingLastPathComponent().appendingPathComponent("was-running"))

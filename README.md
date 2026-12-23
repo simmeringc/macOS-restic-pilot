@@ -25,7 +25,7 @@ macOS Restic Pilot is a native Mac app for [restic](https://restic.net/) backups
 <a href="docs/images/overview-light.png">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/images/overview-dark.png">
-    <img src="docs/images/overview-light.png" alt="Restic Pilot Overview showing 30-day backup health calendar, recovery readiness, and storage summary">
+    <img src="docs/images/overview-light.png" alt="macOS Restic Pilot Overview showing 30-day backup health calendar, recovery readiness, and storage summary">
   </picture>
 </a>
 
@@ -33,7 +33,7 @@ macOS Restic Pilot is a native Mac app for [restic](https://restic.net/) backups
 
 ## Contents
 
-1. [Why Restic Pilot](#why-restic-pilot)
+1. [Why macOS Restic Pilot](#why-macos-restic-pilot)
 2. [Getting started](#getting-started)
 3. [Inside the app](#inside-the-app)
 4. [Menu bar and schedule](#menu-bar-and-schedule)
@@ -43,13 +43,13 @@ macOS Restic Pilot is a native Mac app for [restic](https://restic.net/) backups
 8. [Development](#development)
 9. [Trademarks](#trademarks)
 
-## Why Restic Pilot
+## Why macOS Restic Pilot
 
 If you want full control over how your Mac is backed up, restic is hard to beat. You decide exactly which folders go into each snapshot, what gets skipped, when backups run, and how much history to keep, such as every hourly snapshot for a week and one a day for 90 days. Your data is [encrypted on your Mac](https://restic.readthedocs.io/en/stable/100_references.html) before it leaves, and the repository can live on a local drive, an SFTP server, or usage-billed storage like Backblaze B2, where you [pay only for what you store](https://www.backblaze.com/cloud-storage/pricing).
 
 The catch is that restic is a command-line tool with no interface of its own. Nothing tells you whether the last backup finished, whether a folder you care about is actually included, or which snapshot still holds a file you deleted last week. Answering those questions means reading logs and typing commands, whether you do it yourself or ask an agent to.
 
-Restic Pilot is that missing interface. It answers those questions at a glance and turns a restore into a few clicks, while restic keeps doing the real work underneath. Settings stay in plain text files and every run is logged, so an agent can check on your backups as easily as you can.
+macOS Restic Pilot is that missing interface. It answers those questions at a glance and turns a restore into a few clicks, while restic keeps doing the real work underneath. Settings stay in plain text files and every run is logged, so an agent can check on your backups as easily as you can.
 
 ## Getting started
 
@@ -162,9 +162,9 @@ Backups continue via `launchd` even when the app is closed:
 
 So backups start a little more than an interval apart: with the default of 60 minutes, a run that takes 15 minutes makes it 75.
 
-While its window is open, Restic Pilot also has a Dock icon and full menus: `⌘1` to `⌘8` open each page, `⇧⌘B` backs up now and `⌘Y` shows backup history. Close the window and it goes back to the menu bar only.
+While its window is open, macOS Restic Pilot also has a Dock icon and full menus: `⌘1` to `⌘8` open each page, `⇧⌘B` backs up now and `⌘Y` shows backup history. Close the window and it goes back to the menu bar only.
 
-Clicking a notification opens the relevant section in Restic Pilot. Optional **Secondary local archive** backups (`restic-data-secondary`) run strictly on demand and never alter primary jobs or retention.
+Clicking a notification opens the relevant section in macOS Restic Pilot. Optional **Secondary local archive** backups (`restic-data-secondary`) run strictly on demand and never alter primary jobs or retention.
 
 ## Architecture and files
 
@@ -216,7 +216,7 @@ launchctl kickstart "gui/$(id -u)/com.simmeringc.restic-data-backup"   # trigger
 
 Everything required to recover lives in your repository and your offline copy of the **repository password**, **B2 master key**, and Backblaze login.
 
-- **Easiest path (in the app):** Install Restic Pilot (`make app` or disk image), choose **Recover an existing Mac (read-only)** on step 1, enter your credentials and old Mac name, click **Browse &amp; Restore Files**, recover your data first, and enable scheduled backups afterward.
+- **Easiest path (in the app):** Install macOS Restic Pilot (`make app` or disk image), choose **Recover an existing Mac (read-only)** on step 1, enter your credentials and old Mac name, click **Browse &amp; Restore Files**, recover your data first, and enable scheduled backups afterward.
 - **Terminal path:**
   1. Install restic (`brew install restic`) and raise your B2 daily download cap if needed.
   2. Export `RESTIC_REPOSITORY`, `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, and `RESTIC_PASSWORD` (`read -s`), then verify with `restic snapshots`.

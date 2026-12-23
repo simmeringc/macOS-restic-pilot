@@ -393,7 +393,7 @@ final class RestoreJob: Identifiable {
         guard phase == .restoring else { return }
         task?.cancel()
         phase = .stopped
-        record("WARN", "stopped because Restic Pilot quit")
+        record("WARN", "stopped because macOS Restic Pilot quit")
     }
 
     private var logSummary: String {

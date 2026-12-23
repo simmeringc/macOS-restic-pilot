@@ -8,7 +8,7 @@
 # sample the backed-up roots instead, skipping Desktop, Documents and Downloads.
 # A candidate must be 1 KB to 50 MB and unchanged since the snapshot (modified before it, same size).
 #
-# status.log lines, read by Restic Pilot:
+# status.log lines, read by macOS Restic Pilot:
 #   OK   restore test  <n> files matched  <bytes> bytes  <s>s
 #   FAIL restore test  "<reason>"
 setopt extendedglob pipe_fail

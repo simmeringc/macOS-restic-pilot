@@ -72,7 +72,7 @@ struct AppCommands: Commands {
             .disabled(state.setupActive)
         }
         CommandGroup(replacing: .help) {
-            Link("Restic Pilot Help", destination: Self.help)
+            Link("macOS Restic Pilot Help", destination: Self.help)
         }
     }
 
@@ -89,7 +89,7 @@ struct AppCommands: Commands {
     }
 }
 
-/// Restic Pilot lives in the menu bar. While its main window is open it also behaves like any
+/// macOS Restic Pilot lives in the menu bar. While its main window is open it also behaves like any
 /// other app, with menus, a Dock icon and a place in ⌘Tab, and goes back afterwards.
 @MainActor
 enum MainWindowPresence {

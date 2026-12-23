@@ -1,6 +1,6 @@
 #!/bin/zsh
-# Restic Pilot's settings, loaded by every restic-data script from
-# ~/.config/backup-monitor/config (or $BACKUP_MONITOR_CONFIG_DIR/config). Restic Pilot reads
+# macOS Restic Pilot's settings, loaded by every restic-data script from
+# ~/.config/backup-monitor/config (or $BACKUP_MONITOR_CONFIG_DIR/config). macOS Restic Pilot reads
 # the same file. Run this script on its own to print the settings in effect; it never prints a
 # secret.
 #
@@ -10,7 +10,7 @@
 BM_CONFIG_DIR="${BACKUP_MONITOR_CONFIG_DIR:-$HOME/.config/backup-monitor}"
 BM_CONFIG="$BM_CONFIG_DIR/config"
 if [[ ! -r "$BM_CONFIG" ]]; then
-  print -u2 -r -- "restic-data: no settings at ${BM_CONFIG/#$HOME/~}; run the Restic Pilot installer"
+  print -u2 -r -- "restic-data: no settings at ${BM_CONFIG/#$HOME/~}; run the macOS Restic Pilot installer"
   return 1 2>/dev/null || exit 1
 fi
 source "$BM_CONFIG" || { return 1 2>/dev/null || exit 1; }

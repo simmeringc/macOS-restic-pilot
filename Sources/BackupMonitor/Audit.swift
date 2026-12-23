@@ -301,7 +301,7 @@ enum Audit {
                              : "Missing or unreadable credentials include \(missing.joined(separator: ", ")).")
     }
 
-    /// Every backup alert is a macOS notification: if Restic Pilot may not post them, a failing
+    /// Every backup alert is a macOS notification: if macOS Restic Pilot may not post them, a failing
     /// backup goes unnoticed.
     private static func notificationCheck() async -> AuditItem {
         // Outside an app bundle (swift run, test runners) asking the notification center raises.
@@ -314,7 +314,7 @@ enum Audit {
 
     static func notificationItem(_ status: UNAuthorizationStatus?) -> AuditItem {
         let title = "Notification permission"
-        let settings = "System Settings > Notifications > Restic Pilot"
+        let settings = "System Settings > Notifications > macOS Restic Pilot"
         switch status {
         case .authorized:
             return AuditItem(id: "notifications", title: title, status: .pass,
@@ -327,7 +327,7 @@ enum Audit {
                              detail: "Notifications are turned off, so backup alerts are dropped silently. Turn on Allow Notifications in \(settings).")
         case .notDetermined:
             return AuditItem(id: "notifications", title: title, status: .warn,
-                             detail: "macOS hasn't asked yet. Quit and reopen Restic Pilot to get the prompt, or allow it in \(settings).")
+                             detail: "macOS hasn't asked yet. Quit and reopen macOS Restic Pilot to get the prompt, or allow it in \(settings).")
         default:
             return AuditItem(id: "notifications", title: title, status: .warn,
                              detail: "Could not read the notification setting. Check \(settings).")

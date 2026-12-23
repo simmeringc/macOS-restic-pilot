@@ -2,14 +2,14 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
-  <key>CFBundleName</key><string>Restic Pilot</string>
-  <key>CFBundleDisplayName</key><string>Restic Pilot</string>
+  <key>CFBundleName</key><string>macOS Restic Pilot</string>
+  <key>CFBundleDisplayName</key><string>macOS Restic Pilot</string>
   <key>CFBundleIdentifier</key><string>com.simmeringc.backup-monitor</string>
   <key>CFBundleExecutable</key><string>BackupMonitor</string>
   <key>CFBundleIconFile</key><string>AppIcon</string>
   <key>CFBundlePackageType</key><string>APPL</string>
-  <key>CFBundleShortVersionString</key><string>1.0</string>
-  <key>CFBundleVersion</key><string>2</string>
+  <key>CFBundleShortVersionString</key><string>1.1</string>
+  <key>CFBundleVersion</key><string>3</string>
   <key>LSMinimumSystemVersion</key><string>15.0</string>
   <key>LSUIElement</key><true/>
   <key>NSHighResolutionCapable</key><true/>
@@ -18,9 +18,9 @@
   <array>
     <dict>
       <key>NSMenuItem</key>
-      <dict><key>default</key><string>Show Backup History in Restic Pilot</string></dict>
+      <dict><key>default</key><string>Show Backup History in macOS Restic Pilot</string></dict>
       <key>NSMessage</key><string>showBackupHistory</string>
-      <key>NSPortName</key><string>Restic Pilot</string>
+      <key>NSPortName</key><string>macOS Restic Pilot</string>
       <key>NSSendTypes</key>
       <array><string>public.file-url</string><string>NSFilenamesPboardType</string></array>
       <key>NSSendFileTypes</key><array><string>public.item</string></array>

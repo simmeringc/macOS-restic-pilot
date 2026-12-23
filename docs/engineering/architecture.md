@@ -15,8 +15,8 @@ macOS Restic Pilot separates background backup execution from interactive monito
    - Reads shared settings (`Config.swift`), scoped logs (`BackupModel.swift`, `RunRecord.swift`, `LiveProgress.swift`), and runs cancellable `--no-lock` read-only queries (`Shell.swift`, `Restic.swift`, `UploadAttribution.swift`) plus shared-lock restores (`Restore.swift`, `RestoreQueue.swift`, `RecoveryDrill.swift`).
    - Idle repository refreshes (`BackupModel.loadRepository()`) fetch snapshots only and read cached daily raw-data stats from `stats-cache.json` (falling back to the latest `status.log` `repository size` line), eliminating idle background `restic stats` loops; full stats recalculation and upload attribution run strictly on demand.
    - Coordinates configuration edits with running jobs via POSIX `flock` (`SettingsLock.swift` <-> `~/Library/Logs/restic-data/.settings-lock`).
-   - Registers macOS Services (`NSServices`: **Show Backup History in Restic Pilot**) and the `backup-monitor://` URL scheme (`notify`, `history`) via `Resources/Info.plist`, `FinderService.swift`, and `Notifier.swift`.
-   - Bundles `backup/` (excluding `backup/tests/`) inside `Restic Pilot.app/Contents/Resources/backup/` so Setup and Schedule can install, update, and repair scripts.
+   - Registers macOS Services (`NSServices`: **Show Backup History in macOS Restic Pilot**) and the `backup-monitor://` URL scheme (`notify`, `history`) via `Resources/Info.plist`, `FinderService.swift`, and `Notifier.swift`.
+   - Bundles `backup/` (excluding `backup/tests/`) inside `macOS Restic Pilot.app/Contents/Resources/backup/` so Setup and Schedule can install, update, and repair scripts.
 
 ## Frozen contracts and file locations
 
@@ -63,7 +63,7 @@ macOS Restic Pilot separates background backup execution from interactive monito
 ### App Support state (`~/Library/Application Support/Backup Monitor/`)
 
 - `install-manifest` & `replaced/`: installer manifest and backups of replaced files/app bundles.
-- `index/<scope>.sqlite` (plus `CACHEDIR.TAG`, mode `0700`/`0600`, `flock`-coordinated): private, disposable incremental SQLite metadata index (`MetadataIndex.swift`) for instant local file/version/deleted-file lookup and Finder **Show Backup History in Restic Pilot**; rebuildable or purgeable at any time and never authoritative over the repository.
+- `index/<scope>.sqlite` (plus `CACHEDIR.TAG`, mode `0700`/`0600`, `flock`-coordinated): private, disposable incremental SQLite metadata index (`MetadataIndex.swift`) for instant local file/version/deleted-file lookup and Finder **Show Backup History in macOS Restic Pilot**; rebuildable or purgeable at any time and never authoritative over the repository.
 - `restore-queue.json` (mode `0600`, atomic staged write): durable checkpointed state for resumable large/multi-item restores (`RestoreQueue.swift`), tracking reserved destination inodes so pause, restart recovery, and partial cleanup on cancel stay safe.
 - `drills/<scope>.json` (mode `0600`, atomic staged write, up to 50 records per scope): dated SHA-256 disaster-recovery drill results (`RecoveryDrill.swift`).
 
@@ -99,3 +99,4 @@ Record durable architectural decisions below as seams land:
 - **2026-12-15 · Seam `M5` (`7e1cec1`):** Added private disposable SQLite metadata index (`index/<scope>.sqlite`, system `SQLite3`) + Finder **Show Backup History in Restic Pilot** (`NSServices`, `backup-monitor://history?path=...`), durable checkpointed `RestoreQueue` (`restore-queue.json`) + repeatable SHA-256 **Disaster Recovery Drills** (`drills/<scope>.json`), and optional independently managed secondary encrypted local archive (`secondary-config`, `backup/bin/restic-data-secondary`, `ScheduleView`).
 - **2026-12-22 · Database export:** Added `restic-data-databases`, a daily PostgreSQL export ahead of the first backup of the day, with its own phase, Activity records and Schedule section ([contract](#database-export-contract-database_dir)).
 - **2026-12-23 · Menus and version 1.0:** Added full menus, a Dock menu and regular-app behavior while the main window is open (`AppMenus.swift`, [contract](../design/interface.md#menu-bar-and-overview)), following [BAMA](https://github.com/daveebbelaar/bama)'s rules for menu bar apps. Kept Settings inside the main window with Save and Revert, where BAMA prefers a separate window that applies changes at once, because these settings change what gets backed up and deleted.
+- **2026-12-23 · Renamed to macOS Restic Pilot, version 1.1:** The app file, menus, notifications and Finder service use the full name, so the app can sit beside the separate Restic Pilot for Mac and Windows. `scripts/build-app.sh` moves an earlier copy to the new name and leaves an app with another bundle ID alone. The bundle ID, `backup-monitor://` links, settings folder, logs, Keychain items and jobs did not change.

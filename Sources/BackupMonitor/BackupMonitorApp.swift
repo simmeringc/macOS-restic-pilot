@@ -18,7 +18,7 @@ struct BackupMonitorApp: App {
     }
 
     var body: some Scene {
-        Window("Restic Pilot", id: MainWindowPresence.id) {
+        Window("macOS Restic Pilot", id: MainWindowPresence.id) {
             MainWindow().environment(model)
                 .frame(minWidth: 760, minHeight: 480)
         }

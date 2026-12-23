@@ -7,7 +7,7 @@
 # month: check CHECK_SUBSET of the data, then a restore test (restic-data-restore-test: restores a
 # few random files and compares them).
 #
-# status.log gets one line per event, read by Restic Pilot's Activity:
+# status.log gets one line per event, read by macOS Restic Pilot's Activity:
 #   START backup home                           a run began (no matching result = interrupted);
 #                                       "START backup <n> folders" when backup-paths lists folders
 #   OK    config mirror <n> files
@@ -104,7 +104,7 @@ set_phase() {
   rm -f "$LOGDIR/current-phase"
 }
 
-# What gets backed up: one folder per line in the shared paths file (also read by Restic Pilot),
+# What gets backed up: one folder per line in the shared paths file (also read by macOS Restic Pilot),
 # relative to the home folder. "." is the whole home folder.
 PATHS=()
 while IFS= read -r entry || [[ -n "$entry" ]]; do
@@ -163,7 +163,7 @@ if [[ -n "$DATABASE_DIR" ]] &&
   fi
 fi
 
-# Live progress for Restic Pilot: restic writes a JSON status line every 5 s.
+# Live progress for macOS Restic Pilot: restic writes a JSON status line every 5 s.
 header "backup"
 # iCloud and other online-only files stay in the cloud: reading them would download them.
 EXCLUDE_ARGS=(--exclude-caches --exclude-cloud-files --exclude "$LOGDIR/current-*.jsonl" --exclude "$LOGDIR/current-phase" --exclude-file "$EXCLUDES")
@@ -201,7 +201,7 @@ if (( rc == 3 )); then
   # Only macOS privacy blocks ("operation not permitted") are fixed by Full Disk Access; a plain
   # "permission denied" is a file whose own permissions shut everyone out.
   denied=$(print -r -- "$errors" | grep -ci 'operation not permitted')
-  # A privacy error goes first so the logged reason (which Restic Pilot's Security tab reads) shows it.
+  # A privacy error goes first so the logged reason (which macOS Restic Pilot's Security tab reads) shows it.
   # A long reason keeps its end, where restic puts the error kind ("operation not permitted"); jq
   # counts characters, not bytes, so the cut never splits a UTF-8 character.
   first=$( { print -r -- "$errors" | grep -i 'operation not permitted'; print -r -- "$errors" | grep -vi 'operation not permitted' | grep -v 'no such file or directory'; } | head -1 | /usr/bin/jq -r --arg home "$HOME" \

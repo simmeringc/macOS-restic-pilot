@@ -60,7 +60,7 @@ struct SecurityView: View {
                            purpose: "Check access and deletion permissions with your storage provider.", places: [.keychain])
                 } else {
                     KeyRow(name: "Storage access", technical: config.place,
-                           purpose: "Restic Pilot uses no separate storage key for this destination.", places: [])
+                           purpose: "macOS Restic Pilot uses no separate storage key for this destination.", places: [])
                 }
             } header: {
                 Text("Keys")

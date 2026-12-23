@@ -234,7 +234,7 @@ struct SetupSection: View {
             let lock = try SettingsLock.acquire(home: Paths.home)
             defer { lock.release() }
             guard let result = await Setup.install(toolsOnly: toolsOnly) else {
-                failure = "The installer is missing. Reinstall Restic Pilot to update the jobs."
+                failure = "The installer is missing. Reinstall macOS Restic Pilot to update the jobs."
                 return
             }
             output = (result.output + result.errorOutput).trimmingCharacters(in: .whitespacesAndNewlines)

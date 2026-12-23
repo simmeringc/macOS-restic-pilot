@@ -169,7 +169,7 @@ struct SetupWizard: View {
                 Divider()
                 footer
             }
-            .navigationTitle(flow.rerun ? "Run Setup Again" : "Set Up Restic Pilot")
+            .navigationTitle(flow.rerun ? "Run Setup Again" : "Set Up macOS Restic Pilot")
         }
         .groupBoxStyle(CardGroupBoxStyle())
     }
@@ -338,7 +338,7 @@ private struct WelcomePage: View {
                 HStack(spacing: 16) {
                     Image(nsImage: NSApp.applicationIconImage).resizable().frame(width: 72, height: 72)
                     VStack(alignment: .leading, spacing: 4) {
-                        Text(flow.rerun ? "Set up again" : "Welcome to Restic Pilot").font(.largeTitle.weight(.semibold))
+                        Text(flow.rerun ? "Set up again" : "Welcome to macOS Restic Pilot").font(.largeTitle.weight(.semibold))
                         Text("Encrypted backups of your Mac, in storage you own.").font(.title3).foregroundStyle(.secondary)
                     }
                 }

@@ -125,7 +125,7 @@ final class BackupSettingsDraft {
 
     private static func installWarning(_ result: Shell.Result?) -> String? {
         guard let result else {
-            return "Settings were saved, but the installer is missing. Reinstall Restic Pilot to update the jobs."
+            return "Settings were saved, but the installer is missing. Reinstall macOS Restic Pilot to update the jobs."
         }
         if result.status != 0 {
             let reason = result.errorOutput.split(separator: "\n").first.map(String.init) ?? "exit \(result.status)"

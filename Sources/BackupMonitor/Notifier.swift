@@ -47,7 +47,7 @@ struct NotificationPayload {
 
     func makeContent(quiet: Bool) -> UNMutableNotificationContent {
         let content = UNMutableNotificationContent()
-        content.title = subtitle.isEmpty ? "Restic Pilot" : subtitle
+        content.title = subtitle.isEmpty ? "macOS Restic Pilot" : subtitle
         content.body = message
         content.userInfo = ["section": section.slug]
         if !quiet { content.sound = .default }
@@ -176,7 +176,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
         }
     }
 
-    // Show alerts even while the Restic Pilot window is in front.
+    // Show alerts even while the macOS Restic Pilot window is in front.
     nonisolated func userNotificationCenter(_ center: UNUserNotificationCenter,
                                             willPresent notification: UNNotification) async -> UNNotificationPresentationOptions {
         [.banner, .list, .sound]

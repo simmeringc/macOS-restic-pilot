@@ -1,4 +1,4 @@
-# What the backup skips, read by restic-data-backup (--exclude-file) and by Restic Pilot's
+# What the backup skips, read by restic-data-backup (--exclude-file) and by macOS Restic Pilot's
 # Coverage tab. Lives at ~/.config/backup-monitor/excludes.
 #
 # The hourly job backs up the folders in backup-paths with --exclude-caches (folders a build tool

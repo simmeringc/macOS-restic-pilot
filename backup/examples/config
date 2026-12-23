@@ -1,4 +1,4 @@
-# Restic Pilot settings: read by the restic-data scripts and by the app.
+# macOS Restic Pilot settings: read by the restic-data scripts and by the app.
 # Lives at ~/.config/backup-monitor/config and is never part of the repository.
 #
 # Plain KEY="value" lines only. The scripts source this file with zsh, but the app reads it

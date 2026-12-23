@@ -60,7 +60,7 @@ struct MonitorSettings: View {
 
     private var form: some View {
         Form {
-            Section("Restic Pilot") {
+            Section("macOS Restic Pilot") {
                 Toggle("Open at login", isOn: Binding(
                     get: { openAtLogin },
                     set: { enabled in

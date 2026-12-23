@@ -1,5 +1,5 @@
 #!/bin/zsh
-# Restic Pilot installer. Puts the restic-data scripts in ~/.local/bin and the two launchd jobs
+# macOS Restic Pilot installer. Puts the restic-data scripts in ~/.local/bin and the two launchd jobs
 # in ~/Library/LaunchAgents, and keeps them in step with this copy. Running it again changes only
 # what differs, so install, update and repair are the same command.
 #
@@ -205,7 +205,7 @@ check_config() {
     (( n++ ))
     [[ $line =~ '^[[:space:]]*(#.*)?$' ]] && continue
     [[ $line =~ '^[A-Z_][A-Z0-9_]*=("[^"]*"|'"'"'[^'"'"']*'"'"'|[^[:space:]"'"'"'#]*)[[:space:]]*(#.*)?$' ]] && continue
-    warn "line $n of the config is not a plain KEY=\"value\" line; Restic Pilot ignores it"
+    warn "line $n of the config is not a plain KEY=\"value\" line; macOS Restic Pilot ignores it"
   done
   load_config || { print -u2 "  error: $(tilde "$CONFIG_DIR")/config does not load"; return 1; }
   [[ -n $CFG_RESTIC_REPOSITORY ]] || { print -u2 "  error: RESTIC_REPOSITORY is empty"; errors=1; }
@@ -272,7 +272,7 @@ setup_settings() {
 # ---- install -------------------------------------------------------------------------------
 
 do_install() {
-  [[ -d $SRC/bin && -d $SRC/launchd ]] || die "run this from the backup folder of Restic Pilot"
+  [[ -d $SRC/bin && -d $SRC/launchd ]] || die "run this from the backup folder of macOS Restic Pilot"
   (( dry )) && say "Dry run: nothing is changed."
   [[ -n $destdir ]] && say "Staging under $destdir; launchd is left alone."
   setup_settings
@@ -297,7 +297,7 @@ do_install() {
 
   if (( ! dry )); then
     mkdir -p "$(at "$STATE_DIR")"
-    { print -r -- "# Restic Pilot install manifest: sha256, path. Written by install.sh."
+    { print -r -- "# macOS Restic Pilot install manifest: sha256, path. Written by install.sh."
       print -r -- "# version $(version)"
       print -r -- "# installed $(date '+%Y-%m-%d %H:%M:%S')"
       print -rl -- $manifest_lines

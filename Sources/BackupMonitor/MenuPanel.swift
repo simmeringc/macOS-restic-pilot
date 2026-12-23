@@ -172,9 +172,9 @@ struct MenuPanel: View {
                 openMainWindow()
             } label: {
                 HStack(spacing: 7) {
-                    PilotMark().fill(style: FillStyle(eoFill: true))
-                        .frame(width: 22, height: 15).accessibilityHidden(true)
-                    Text("Open Restic Pilot")
+                    StatusCloudShape().subtracting(StatusCloudArrowShape())
+                        .frame(width: 20, height: 20).accessibilityHidden(true)
+                    Text("Open macOS Restic Pilot")
                 }
                 .frame(maxWidth: .infinity)
             }
@@ -210,26 +210,6 @@ private struct MenuPanelSecondaryButtonStyle: ButtonStyle {
             .contentShape(shape)
             .opacity(isEnabled ? 1 : 0.45)
             .onHover { hovering = $0 }
-    }
-}
-
-/// Monochrome version of the Restic Pilot cloud with a compass needle cutout.
-/// Inherits the button foreground so the mark stays legible on any accent color.
-private struct PilotMark: Shape {
-    func path(in rect: CGRect) -> Path {
-        var path = Path()
-        path.move(to: CGPoint(x: 25, y: 76))
-        path.addCurve(to: CGPoint(x: 21, y: 27), control1: CGPoint(x: -6, y: 76), control2: CGPoint(x: -9, y: 32))
-        path.addCurve(to: CGPoint(x: 93, y: 29), control1: CGPoint(x: 31, y: -10), control2: CGPoint(x: 84, y: -9))
-        path.addCurve(to: CGPoint(x: 90, y: 76), control1: CGPoint(x: 122, y: 33), control2: CGPoint(x: 120, y: 76))
-        path.closeSubpath()
-        path.move(to: CGPoint(x: 57, y: 12))
-        path.addLine(to: CGPoint(x: 80, y: 62))
-        path.addLine(to: CGPoint(x: 57, y: 50))
-        path.addLine(to: CGPoint(x: 34, y: 62))
-        path.closeSubpath()
-        return path.applying(CGAffineTransform(translationX: rect.minX, y: rect.minY)
-            .scaledBy(x: rect.width / 114, y: rect.height / 76))
     }
 }
 
@@ -355,14 +335,14 @@ struct SetupPrompt: View {
             HStack(spacing: 10) {
                 StatusCloud(health: .unknown, height: 30)
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("Restic Pilot is not set up").font(.headline)
+                    Text("macOS Restic Pilot is not set up").font(.headline)
                     Text("Nothing is being backed up yet.").font(.subheadline).foregroundStyle(.secondary)
                 }
             }
             Text("Setup connects to your storage, picks what to back up and starts the first backup. It takes about five minutes.")
                 .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             Button(action: start) {
-                Text("Set Up Restic Pilot…").frame(maxWidth: .infinity)
+                Text("Set Up macOS Restic Pilot…").frame(maxWidth: .infinity)
             }
             .buttonStyle(.borderedProminent)
         }

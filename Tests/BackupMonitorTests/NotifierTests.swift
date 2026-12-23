@@ -51,7 +51,7 @@ import UserNotifications
         #expect(try payload("section=invalid&subtitle=Backup%20check%20failed").section == .activity)
         let unknown = try payload("section=bad&kind=other")
         #expect(unknown.section == .activity)
-        #expect(unknown.makeContent(quiet: false).title == "Restic Pilot")
+        #expect(unknown.makeContent(quiet: false).title == "macOS Restic Pilot")
         #expect(NotificationPayload.route(userInfo: [:]) == .activity)
         #expect(NotificationPayload.route(userInfo: ["section": 1]) == .activity)
         for address in ["https://notify?section=security", "backup-monitor://history?section=restore"] {

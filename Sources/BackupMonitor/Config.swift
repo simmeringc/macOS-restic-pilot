@@ -7,7 +7,7 @@ extension BackupConfig {
     }
 }
 
-/// Restic Pilot's settings: ~/.config/backup-monitor/config, the file the restic-data scripts
+/// macOS Restic Pilot's settings: ~/.config/backup-monitor/config, the file the restic-data scripts
 /// load too. The file is zsh, but the app reads it without a shell, so it understands only plain
 /// `KEY="value"` lines (double, single or no quotes) with `$HOME`, `${HOME}` or a leading `~` in
 /// values. Unknown keys and lines it cannot read are ignored. The defaults match

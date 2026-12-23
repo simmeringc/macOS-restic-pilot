@@ -1,5 +1,5 @@
 #!/bin/zsh
-# restic against the repository in Restic Pilot's settings. Every script and the app go
+# restic against the repository in macOS Restic Pilot's settings. Every script and the app go
 # through it. Secrets never pass as arguments or sit in the settings file:
 #   repository password  Keychain item KEYCHAIN_REPO_PASSWORD, or the file RESTIC_PASSWORD_FILE
 #   storage key ID, key  Keychain items KEYCHAIN_B2_KEY_ID and KEYCHAIN_B2_KEY, for s3: and b2:

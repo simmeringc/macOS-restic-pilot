@@ -298,7 +298,7 @@ struct SetupAnswers: Equatable, Sendable {
 
     /// backup-paths: "." for the whole home folder, or one folder per line.
     var backupPathsText: String {
-        let header = "# Folders to back up, relative to the home folder; \".\" is the whole home folder.\n# Written by Restic Pilot. Edit Settings in the app changes it too.\n"
+        let header = "# Folders to back up, relative to the home folder; \".\" is the whole home folder.\n# Written by macOS Restic Pilot. Edit Settings in the app changes it too.\n"
         return header + (wholeHome ? "." : folders.joined(separator: "\n")) + "\n"
     }
 
@@ -433,7 +433,7 @@ enum ConfigWriter {
         }
         if !added.isEmpty {
             if lines.last?.isEmpty == false { lines.append("") }
-            lines.append("# Set by Restic Pilot.")
+            lines.append("# Set by macOS Restic Pilot.")
             lines += added
         }
         return lines.joined(separator: "\n") + "\n"

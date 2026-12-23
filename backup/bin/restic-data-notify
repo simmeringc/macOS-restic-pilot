@@ -1,6 +1,6 @@
 #!/bin/zsh
 # restic-data-notify <subtitle> <message> [section]
-# Posts a backup alert through Restic Pilot, which shows it as its own notification and opens
+# Posts a backup alert through macOS Restic Pilot, which shows it as its own notification and opens
 # its window when clicked. Falls back to a plain AppleScript notification if the app is missing.
 source "${0:A:h}/restic-data-config" 2>/dev/null || LOGDIR="$HOME/Library/Logs/restic-data"
 uri() { /usr/bin/jq -rn --arg v "$1" '$v | @uri'; }
@@ -30,7 +30,7 @@ fi
 # Pass text as arguments so quotes and backslashes in a message cannot run AppleScript.
 if ! "$OSASCRIPT_BIN" - "$1" "$2" >/dev/null 2>&1 <<'APPLESCRIPT'
 on run argv
-  display notification (item 2 of argv) with title "Restic Pilot" subtitle (item 1 of argv)
+  display notification (item 2 of argv) with title "macOS Restic Pilot" subtitle (item 1 of argv)
 end run
 APPLESCRIPT
 then

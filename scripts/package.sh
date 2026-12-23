@@ -1,5 +1,5 @@
 #!/bin/zsh
-# Build a release copy of Restic Pilot and a drag-to-Applications disk image in dist/.
+# Build a release copy of macOS Restic Pilot and a drag-to-Applications disk image in dist/.
 #   scripts/package.sh
 # The app is signed ad hoc: it runs on the Mac that built it, and on another Mac after the user
 # allows it in System Settings > Privacy & Security. docs/releasing.md explains how to sign it
@@ -11,8 +11,8 @@ VERSION=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' Resourc
 DIST=dist
 STAGE=$(mktemp -d "${TMPDIR:-/tmp}/backup-monitor-dmg.XXXXXX")
 trap 'rm -rf -- "$STAGE"' EXIT
-APP="$STAGE/Restic Pilot.app"
-DMG="$DIST/Restic-Pilot-$VERSION.dmg"
+APP="$STAGE/macOS Restic Pilot.app"
+DMG="$DIST/macOS-Restic-Pilot-$VERSION.dmg"
 
 scripts/bundle.sh "$APP"
 codesign --force --sign - --timestamp=none "$APP"
@@ -22,10 +22,10 @@ codesign --verify --strict "$APP"
 ln -s /Applications "$STAGE/Applications"
 mkdir -p "$DIST"
 rm -f "$DMG"
-hdiutil create -quiet -volname "Restic Pilot" -srcfolder "$STAGE" -fs HFS+ -format UDZO -ov "$DMG"
+hdiutil create -quiet -volname "macOS Restic Pilot" -srcfolder "$STAGE" -fs HFS+ -format UDZO -ov "$DMG"
 hdiutil verify -quiet "$DMG"
-rm -rf "$DIST/Restic Pilot.app"
-ditto "$APP" "$DIST/Restic Pilot.app"
+rm -rf "$DIST/macOS Restic Pilot.app"
+ditto "$APP" "$DIST/macOS Restic Pilot.app"
 
-print -r -- "app: $DIST/Restic Pilot.app"
+print -r -- "app: $DIST/macOS Restic Pilot.app"
 print -r -- "dmg: $DMG ($(du -h "$DMG" | cut -f1 | tr -d ' '), signed ad hoc, not notarized)"

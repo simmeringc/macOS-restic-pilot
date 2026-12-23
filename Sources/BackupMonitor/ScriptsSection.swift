@@ -40,7 +40,7 @@ struct BackupScript: Identifiable, Sendable {
         "Loads the settings for every other script. Run it in a terminal to print the settings in effect; it never prints a secret.")
     static let settings = setting("config", "The settings: repository, host name, restic, Keychain item names, retention, the monthly checks, the watchdog limit, the config mirror and the database export. Read by every script and by this app.")
     static let notify = script("restic-data-notify", "When something fails",
-        "Records an alert in status.log and shows it as a Restic Pilot notification, or a plain macOS notification if the app is missing.",
+        "Records an alert in status.log and shows it as a macOS Restic Pilot notification, or a plain macOS notification if the app is missing.",
         activity: { $0.kind == .alert })
 
     /// The backup job, in the order it runs things.

@@ -3,8 +3,8 @@
 `make dmg` (or `scripts/package.sh`) builds a release copy of the app and a disk image:
 
 ```
-dist/Restic Pilot.app
-dist/Restic-Pilot-<version>.dmg
+dist/macOS Restic Pilot.app
+dist/macOS-Restic-Pilot-<version>.dmg
 ```
 
 The version comes from `CFBundleShortVersionString` in `Resources/Info.plist`. Raise it, and
@@ -20,7 +20,7 @@ The app is signed ad hoc (`codesign --sign -`). That is enough to run it on the 
 it. On any other Mac, Gatekeeper blocks the first launch because the app is not from an
 identified developer. To open it there:
 
-1. Drag Restic Pilot to Applications and open it. macOS says it cannot verify the developer.
+1. Drag macOS Restic Pilot to Applications and open it. macOS says it cannot verify the developer.
 2. Open System Settings > Privacy & Security, scroll to Security, and click Open Anyway.
 3. Confirm with Touch ID or your password.
 
@@ -55,8 +55,8 @@ hardened runtime (`--options runtime`) and a secure timestamp.
 
 ```sh
 IDENTITY="Developer ID Application: Your Name (TEAMID1234)"
-APP="dist/Restic Pilot.app"
-DMG="dist/Restic-Pilot-<version>.dmg"
+APP="dist/macOS Restic Pilot.app"
+DMG="dist/macOS-Restic-Pilot-<version>.dmg"
 
 # Sign the app, then build the disk image from the signed app, then sign the image.
 codesign --force --options runtime --timestamp --sign "$IDENTITY" "$APP"

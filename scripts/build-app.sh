@@ -1,23 +1,30 @@
 #!/bin/zsh
-# Build Restic Pilot and install it as ~/Applications/Restic Pilot.app.
+# Build macOS Restic Pilot and install it as ~/Applications/macOS Restic Pilot.app.
 #   scripts/build-app.sh          build, install, relaunch
 #   scripts/build-app.sh --no-run build and install only
 set -euo pipefail
 cd "${0:A:h}/.."
 
-APP="$HOME/Applications/Restic Pilot.app"
-# Keep the same bundle identity and signing certificate across the rename.
-LEGACY="$HOME/Applications/Backup Monitor.app"
-for candidate in "$LEGACY" "$APP"; do
-  if [[ -L "$candidate" || ( -e "$candidate" && "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$candidate/Contents/Info.plist" 2>/dev/null)" != com.simmeringc.backup-monitor ) ]]; then
-    echo "Cannot replace an unrecognized app at $candidate" >&2
-    exit 1
-  fi
-done
-if [[ -d "$LEGACY" && -d "$APP" ]]; then
-  echo "Both Backup Monitor and Restic Pilot are installed. Keep one copy before rebuilding." >&2
+APP="$HOME/Applications/macOS Restic Pilot.app"
+ID=com.simmeringc.backup-monitor
+bundle_id() { /usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$1/Contents/Info.plist" 2>/dev/null; }
+if [[ -L "$APP" || ( -e "$APP" && "$(bundle_id "$APP")" != "$ID" ) ]]; then
+  echo "Cannot replace an unrecognized app at $APP" >&2
   exit 1
 fi
+# This app's earlier names. The rename keeps its bundle identity and signing certificate, so its
+# permissions carry over. An app with the same name and another identity, such as the Restic Pilot
+# for Mac and Windows, is a different app and is left alone.
+LEGACY=
+for name in "Restic Pilot" "Backup Monitor"; do
+  candidate="$HOME/Applications/$name.app"
+  [[ -d "$candidate" && ! -L "$candidate" && "$(bundle_id "$candidate")" == "$ID" ]] || continue
+  if [[ -n "$LEGACY" || -d "$APP" ]]; then
+    echo "More than one copy of this app is installed in ~/Applications. Keep one before rebuilding." >&2
+    exit 1
+  fi
+  LEGACY=$candidate
+done
 
 # Stage the entire replacement on the same volume. Keep the previous Contents
 # outside a .app so Spotlight and login items see only one copy of the app.
@@ -25,7 +32,7 @@ mkdir -p "$HOME/Applications"
 ROOT="$HOME/Library/Application Support/Backup Monitor/replaced"
 mkdir -p "$ROOT"
 STAGE=$(mktemp -d "$ROOT/app.XXXXXX")
-NEW="$STAGE/Restic Pilot.app"
+NEW="$STAGE/macOS Restic Pilot.app"
 scripts/bundle.sh "$NEW"
 # Sign with the local certificate when it is in the keychain: macOS ties privacy permissions
 # (Downloads access, notifications) to the signer, so they survive rebuilds. The certificate is
@@ -73,6 +80,8 @@ if (( had_app )); then
 fi
 rm -f "$STAGE/replace-app" "$STAGE/was-running"
 if (( ! had_app )); then rmdir "$STAGE"; fi
-/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$APP"
+lsregister=/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister
+[[ "$previous" == "$APP" ]] || "$lsregister" -u "$previous" 2>/dev/null || true
+"$lsregister" -f "$APP"
 if [[ -n "$IDENTITY" ]]; then signer="Backup Monitor Local Signing"; else signer="ad hoc"; fi
 echo "installed: $APP (signed: $signer)"

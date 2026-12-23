@@ -1,10 +1,10 @@
 #!/bin/zsh
-# Build Restic Pilot in release mode and assemble the app bundle at the given path. Used by
+# Build macOS Restic Pilot in release mode and assemble the app bundle at the given path. Used by
 # build-app.sh (install on this Mac) and package.sh (a DMG to share). It does not sign.
-#   scripts/bundle.sh <path/to/Restic Pilot.app>
+#   scripts/bundle.sh <path/to/macOS Restic Pilot.app>
 set -euo pipefail
 cd "${0:A:h}/.."
-APP=${1:?usage: scripts/bundle.sh <path/to/Restic Pilot.app>}
+APP=${1:?usage: scripts/bundle.sh <path/to/macOS Restic Pilot.app>}
 
 swift build -c release --product BackupMonitor
 BIN="$(swift build -c release --show-bin-path)/BackupMonitor"
