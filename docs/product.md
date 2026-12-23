@@ -4,7 +4,7 @@ macOS Restic Pilot is a native macOS 15+ backup and recovery application built o
 
 ## Name and logo
 
-This project and its app are **macOS Restic Pilot**, with the silver icon. Always use the full name: Restic Pilot, with the white `rp` on near-black, is a separate app for Mac and Windows, and both can be installed at once.
+This project and its app are **macOS Restic Pilot**, with the silver icon. Always use the full name: Restic Pilot, with the blue cloud, is a separate app for Mac and Windows, and both can be installed at once.
 
 Settings, logs, scheduled jobs and the app's identity keep their original `backup-monitor` and `restic-data` names, so renaming the app never disturbs a working backup. Another app must not reuse them.
 
