@@ -118,6 +118,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
         MainWindowPresence.didClose()
     }
 
+    /// Opening the app again from Spotlight, Finder or the Dock shows the main window. Login
+    /// starts it quietly, because that is a launch and not a reopen.
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows: Bool) -> Bool {
+        if let window = MainWindowPresence.window, window.isVisible || window.isMiniaturized { return true }
+        NotificationCenter.default.post(name: .openMainWindow, object: nil)
+        return false
+    }
+
     /// The Dock icon shows only while the main window is open. Its menu offers what is useful
     /// from another app.
     func applicationDockMenu(_ sender: NSApplication) -> NSMenu? {
